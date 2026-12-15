@@ -12,6 +12,7 @@
 #include "core.h"
 #include "fault_injection.h"
 #include "stats.h"
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -96,7 +97,10 @@ private:
 public:
 	std::vector<uint64_t> m_page_walk_cacheblocks;	/* timeseries stats */
 
-	// constructors/destructors
+	// Creates the cache set of an index, which the cache then owns
+	using SetCreator = std::function<CacheSet *(UInt32)>;
+
+	// constructors/destructors.  With create_set, replacement_policy is not used.
 	Cache(String name,
 		  String cfgname,
 		  core_id_t core_id,
@@ -106,7 +110,8 @@ public:
 		  cache_t cache_type,
 		  hash_t hash = CacheBase::HASH_MASK,
 		  FaultInjector *fault_injector = NULL,
-		  AddressHomeLookup *ahl = NULL, bool is_tlb = false, int *page_size = NULL, int number_of_page_sizes = 0);
+		  AddressHomeLookup *ahl = NULL, bool is_tlb = false, int *page_size = NULL, int number_of_page_sizes = 0,
+		  const SetCreator &create_set = {});
 	~Cache();
 
 	Lock &getSetLock(IntPtr addr);

@@ -17,8 +17,10 @@
 #include "epoch_manager.h"
 #include "hooks_manager.h"
 #include "simulator.h"
+#include "system_stats.h"
 #include "watchdog.h"
 
+#include <array>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -58,6 +60,91 @@ void print(const char* format, ...)
 EpochCntlr& domain(const UInt32 id) { return *manager->getEpochCntlrs()[id]; }
 UInt32 numDomains() { return manager->getEpochCntlrs().size(); }
 UInt64 now() { return Sim()->getClockSkewMinimizationServer()->getGlobalTime().getFS(); }
+
+void checkSystemStats()
+{
+   auto* const core_manager = Sim()->getCoreManager();
+   const auto total_cores   = Sim()->getConfig()->getTotalCores();
+   CHECK(stats::getGlobalTime() == Sim()->getClockSkewMinimizationServer()->getGlobalTime());
+   CHECK(stats::getTotalInstructions() == core_manager->getInstructionCount());
+   CHECK(stats::getSimTime() == stats::getSimTime(0));
+   CHECK(stats::getUserTime() == stats::getUserTime(0));
+   CHECK(stats::getCycles() == stats::getCycles(0));
+   CHECK(stats::getEpochId() == stats::getEpochId(0));
+   CHECK(stats::getCoreInfo() == stats::getCoreInfo(0));
+
+   const auto instructions = stats::getInstructionsPerCore();
+   const auto core_infos   = stats::getCoreInfoPerCore();
+   const auto sim_times    = stats::getSimTimePerCore();
+   const auto user_times   = stats::getUserTimePerCore();
+   const auto cycles       = stats::getCyclesPerCore();
+   const auto epoch_ids    = stats::getEpochIdPerCore();
+   const auto instr_summary = stats::getInstructionsSummary();
+   const auto core_summary  = stats::getCoreInfoSummary();
+   CHECK(instructions.size() == total_cores);
+   CHECK(core_infos.size() == total_cores);
+   CHECK(sim_times.size() == total_cores);
+   CHECK(user_times.size() == total_cores);
+   CHECK(cycles.size() == total_cores);
+   CHECK(epoch_ids.size() == total_cores);
+   CHECK(instr_summary.first == core_manager->getInstructionCount());
+   CHECK(instr_summary.second == instructions);
+   CHECK(core_summary.first == instr_summary.first);
+   CHECK(core_summary.second == core_infos);
+
+   const std::array selected_cores{ core_id_t{ 0 } };
+   CHECK(stats::getTotalInstructions(selected_cores) == instructions.at(0));
+   CHECK(stats::getInstructionsPerCore(selected_cores).size() == 1);
+   CHECK(stats::getCoreInfoPerCore(selected_cores).size() == 1);
+
+   UInt64 dram_reads  = 0;
+   UInt64 dram_writes = 0;
+   for (core_id_t id = 0; id < static_cast<core_id_t>(total_cores); ++id)
+   {
+      auto* const core = core_manager->getCoreFromID(id);
+      CHECK(instructions.at(id) == core->getInstructionCount());
+      CHECK(stats::getSimTime(id) == core->getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD));
+      CHECK(stats::getUserTime(id) == core->getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD));
+      CHECK(sim_times.at(id) == stats::getSimTime(id));
+      CHECK(user_times.at(id) == stats::getUserTime(id));
+      CHECK(stats::getCycles(id) == SubsecondTime::divideRounded(
+                                         stats::getGlobalTime(), core->getDvfsDomain()->getPeriod()));
+      CHECK(cycles.at(id) == stats::getCycles(id));
+      CHECK(core_infos.at(id).id == id);
+      CHECK(core_infos.at(id).instructions == core->getInstructionCount());
+      CHECK(core_infos.at(id).cycles == stats::getCycles(id));
+
+      if (auto* const epoch_manager = Sim()->getEpochManager())
+      {
+         CHECK(stats::getEpochId(id) == epoch_manager->getEpochCntlr(id).getCurrentEID());
+         CHECK(epoch_ids.at(id) == stats::getEpochId(id));
+         CHECK(core_infos.at(id).epoch_id == stats::getEpochId(id));
+      }
+      else
+      {
+         CHECK(stats::getEpochId(id) == 0);
+         CHECK(epoch_ids.at(id) == 0);
+         CHECK(core_infos.at(id).epoch_id == 0);
+      }
+
+      if (auto* const metric = Sim()->getStatsManager()->getMetricObject("dram", id, "reads"))
+         dram_reads += metric->recordMetric();
+      if (auto* const metric = Sim()->getStatsManager()->getMetricObject("dram", id, "writes"))
+         dram_writes += metric->recordMetric();
+   }
+   const auto dram_accesses = stats::getDramAccesses();
+   const auto dram_summary  = stats::getDramAccessSummary();
+   const auto dram_info     = stats::getDramInfo();
+   CHECK(dram_accesses.at(DramCntlrInterface::READ) == dram_reads);
+   CHECK(dram_accesses.at(DramCntlrInterface::WRITE) == dram_writes);
+   CHECK(dram_summary.first == dram_reads + dram_writes);
+   CHECK(dram_summary.second == dram_accesses);
+   CHECK(stats::getDramAccesses(DramCntlrInterface::READ) == dram_reads);
+   CHECK(stats::getDramAccesses(DramCntlrInterface::WRITE) == dram_writes);
+   CHECK(dram_info.reads == dram_reads);
+   CHECK(dram_info.writes == dram_writes);
+   CHECK(dram_info.accesses == dram_reads + dram_writes);
+}
 
 // The actions of the scenario, called by the hooks after the event is logged
 std::function<void()> on_barrier = [] {}, before_stats = [] {}, on_end = [] {};
@@ -400,7 +487,10 @@ std::unique_ptr<EpochManager> createForTest()
    hooks->registerHook(HookType::HOOK_EPOCH_TIMEOUT, onEpoch<'T', on_timeout>, 0);
    hooks->registerHook(HookType::HOOK_PRE_STAT_WRITE, [](UInt64, const UInt64 prefix) -> SInt64 {
       if (std::string_view(reinterpret_cast<const char*>(prefix)) == "stop")
+      {
          before_stats();
+         checkSystemStats();
+      }
       return -1;
    }, 0);
    hooks->registerHook(HookType::HOOK_SIM_END, [](UInt64, UInt64) -> SInt64 {

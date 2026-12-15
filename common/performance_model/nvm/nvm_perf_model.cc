@@ -1,0 +1,172 @@
+#include "nvm_perf_model.h"
+#include "config.h"
+#include "config.hpp"
+#include "log.h"
+#include "nvm_perf_model_constant.h"
+#include "nvm_perf_model_normal.h"
+#include "nvm_perf_model_readwrite.h"
+#include "shmem_perf.h"
+#include "simulator.h"
+#include "stats.h"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+
+namespace
+{
+constexpr auto TECHNOLOGY_KEY = "perf_model/dram/technology";
+constexpr std::array TECHNOLOGIES{ "nvm", "optane", "pcm", "stt-ram", "memristor", "reram" };
+
+SubsecondTime
+loadLatency(const String& technology, const String& parameter)
+{
+   const String key = "perf_model/" + technology + "/" + parameter;
+   const double ns  = Sim()->getCfg()->getFloat(key);
+   LOG_ASSERT_ERROR(ns >= 0, "Invalid %s: %g (expected: nanoseconds, zero or more)", key.c_str(), ns);
+
+   // Same conversion as perf_model/dram/latency, so that equal values give equal times
+   return SubsecondTime::FS() * static_cast<uint64_t>(TimeConverter<float>::NStoFS(ns));
+}
+
+// The section of the technology may set its own bandwidth; otherwise it is that of the DRAM
+float
+loadBandwidth(const String& technology)
+{
+   const String own_key   = "perf_model/" + technology + "/per_controller_bandwidth";
+   const String key       = Sim()->getCfg()->hasKey(own_key) ? own_key : "perf_model/dram/per_controller_bandwidth";
+   const double bandwidth = Sim()->getCfg()->getFloat(key);
+   LOG_ASSERT_ERROR(bandwidth > 0, "Invalid %s: %g (expected: GB/s, more than zero)", key.c_str(), bandwidth);
+   return 8 * bandwidth;// bytes to bits
+}
+
+UInt32
+loadCount(const String& key)
+{
+   const SInt64 value = Sim()->getCfg()->getInt(key);
+   LOG_ASSERT_ERROR(value >= 1 && value <= std::numeric_limits<UInt16>::max(), "Invalid %s: %" PRId64 " (expected: 1 to %u)",
+                    key.c_str(), value, std::numeric_limits<UInt16>::max());
+   return static_cast<UInt32>(value);
+}
+
+std::optional<NvmWriteQueue>
+loadWriteQueue()
+{
+   const String section = "perf_model/dram/write_queue/";
+   if (!Sim()->getCfg()->getBool(section + "enabled"))
+      return std::nullopt;
+
+   return NvmWriteQueue({ .num_entries     = loadCount(section + "num_entries"),
+                          .parallel_writes = loadCount(section + "parallel_writes"),
+                          .merging         = Sim()->getCfg()->getBool(section + "merging"),
+                          .enqueue_latency = loadLatency("dram/write_queue", "enqueue_latency") });
+}
+}
+
+std::optional<String>
+NvmPerfModel::loadTechnology()
+{
+   const String technology = Sim()->getCfg()->getString(TECHNOLOGY_KEY);
+   if (technology == "dram")
+      return std::nullopt;
+
+   LOG_ASSERT_ERROR(std::ranges::contains(TECHNOLOGIES, technology),
+                    "Invalid %s: '%s' (expected: dram, nvm, optane, pcm, stt-ram, memristor, reram)",
+                    TECHNOLOGY_KEY, technology.c_str());
+   return technology;
+}
+
+NvmPerfModel*
+NvmPerfModel::create(const core_id_t core_id, const UInt32 cache_block_size, const String& technology, const String& type,
+                     const String& name)
+{
+   if (type == "constant")
+      return new NvmPerfModelConstant(core_id, cache_block_size, technology, name);
+   if (type == "readwrite")
+      return new NvmPerfModelReadWrite(core_id, cache_block_size, technology, name);
+   if (type == "normal")
+      return new NvmPerfModelNormal(core_id, cache_block_size, technology, name);
+
+   LOG_PRINT_ERROR("Invalid NVM model type '%s' in perf_model/dram/type (expected: constant, readwrite, normal)",
+                   type.c_str());
+   return nullptr;
+}
+
+NvmPerfModel::NvmPerfModel(const core_id_t core_id, const UInt32 cache_block_size, const String& technology,
+                           const String& name) :
+    DramPerfModel(core_id, cache_block_size),
+    m_core_id(core_id),
+    m_name(name),
+    m_cache_block_size(cache_block_size),
+    m_bandwidth(loadBandwidth(technology)),
+    m_read_cost(loadLatency(technology, "read_latency")),
+    m_write_cost(loadLatency(technology, "write_latency")),
+    m_write_queue(loadWriteQueue()),
+    m_total_access_latency(SubsecondTime::Zero()),
+    m_total_read_access_latency(SubsecondTime::Zero()),
+    m_total_write_access_latency(SubsecondTime::Zero())
+{
+   registerStatsMetric(name, core_id, "total-access-latency", &m_total_access_latency);
+   registerStatsMetric(name, core_id, "total-read-access-latency", &m_total_read_access_latency);
+   registerStatsMetric(name, core_id, "total-write-access-latency", &m_total_write_access_latency);
+
+   if (m_write_queue)
+   {
+      const String queue_name = name + "-write-queue";
+      auto& statistics        = m_write_queue->getStatistics();
+      registerStatsMetric(queue_name, core_id, "writes", &statistics.writes);
+      registerStatsMetric(queue_name, core_id, "merged", &statistics.merged);
+      registerStatsMetric(queue_name, core_id, "full", &statistics.full);
+      registerStatsMetric(queue_name, core_id, "total-write-delay", &statistics.total_write_delay);
+      registerStatsMetric(queue_name, core_id, "total-read-delay", &statistics.total_read_delay);
+   }
+}
+
+QueueModel*
+NvmPerfModel::createQueueModel(const String& suffix) const
+{
+   if (!Sim()->getCfg()->getBool("perf_model/dram/queue_model/enabled"))
+      return nullptr;
+
+   return QueueModel::create(m_name + "-queue" + suffix, m_core_id, Sim()->getCfg()->getString("perf_model/dram/queue_model/type"),
+                             m_bandwidth.getRoundedLatency(8 * m_cache_block_size));// bytes to bits
+}
+
+SubsecondTime
+NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_size, const core_id_t requester,
+                               const IntPtr address, const DramCntlrInterface::access_t access_type, ShmemPerf* perf,
+                               bool /*is_metadata*/)
+{
+   if (!m_enabled || requester >= static_cast<core_id_t>(Config::getSingleton()->getApplicationCores()))
+      return SubsecondTime::Zero();
+
+   const SubsecondTime processing_time = m_bandwidth.getRoundedLatency(8 * pkt_size);// bytes to bits
+   SubsecondTime access_cost           = computeAccessCost(access_type);
+   SubsecondTime write_queue_delay     = SubsecondTime::Zero();
+
+   if (m_write_queue && access_type == DramCntlrInterface::READ)
+   {
+      write_queue_delay = m_write_queue->read(pkt_time);
+   }
+   else if (m_write_queue)
+   {
+      // The sender waits until the queue accepts the write, and not until the cells hold it
+      write_queue_delay = m_write_queue->write(address, pkt_time, access_cost);
+      access_cost       = SubsecondTime::Zero();
+   }
+
+   const SubsecondTime queue_delay = write_queue_delay
+                                   + computeQueueDelay(pkt_time + write_queue_delay, processing_time, requester, access_type);
+   const SubsecondTime access_latency = queue_delay + processing_time + access_cost;
+
+   perf->updateTime(pkt_time);
+   perf->updateTime(pkt_time + queue_delay, ShmemPerf::DRAM_QUEUE);
+   perf->updateTime(pkt_time + queue_delay + processing_time, ShmemPerf::DRAM_BUS);
+   perf->updateTime(pkt_time + access_latency, ShmemPerf::DRAM_DEVICE);
+
+   m_num_accesses++;
+   m_total_access_latency += access_latency;
+   (access_type == DramCntlrInterface::READ ? m_total_read_access_latency : m_total_write_access_latency) += access_latency;
+
+   return access_latency;
+}

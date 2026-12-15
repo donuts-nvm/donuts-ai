@@ -108,6 +108,13 @@ DramDirectoryCntlr::handleMsgFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
 
    MYLOG("begin for address %lx, %d in queue", address, m_dram_directory_req_queue_list->size(address));
 
+   if (shmem_msg_type == ShmemMsg::PERSIST_REQ)
+   {
+      // Not about a block: there is nothing to look up
+      processPersistReqFromL2Cache(shmem_msg);
+      return;
+   }
+
    // Look up line state in the tag directory
    // This is just for modeling the TD lookup time (this is the only place where we call getDirectoryEntry with modeled==true),
    // elsewhere we assume outstanding requests are stored in a fast MSHR-like structure
@@ -174,6 +181,11 @@ DramDirectoryCntlr::handleMsgFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
          // Store to a write-through LLC: the sender keeps the line, so the directory state does not change
          MYLOG("WRITE THROUGH<%u @ %lx", sender, address);
          sendDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(), msg_time, shmem_msg->getBlockType());
+         break;
+
+      case ShmemMsg::COMMIT_REQ:
+         MYLOG("COMMIT REQ<%u @ %lx", sender, address);
+         processCommitReqFromL2Cache(sender, shmem_msg);
          break;
 
       default:
@@ -1213,6 +1225,50 @@ DramDirectoryCntlr::processWbRepFromL2Cache(core_id_t sender, ShmemMsg* shmem_ms
       LOG_PRINT_ERROR("Should not reach here");
    }
    MYLOG("End @ %lx", address);
+}
+
+void
+DramDirectoryCntlr::processCommitReqFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
+{
+   IntPtr address = shmem_msg->getAddress();
+   DirectoryEntry* directory_entry = m_dram_directory_cache->getDirectoryEntry(address);
+
+   // The entry may already be the victim of a replacement, waiting for the FLUSH_REP of the sender. That
+   // reply comes after this message, so the entry still exists
+   LOG_ASSERT_ERROR(directory_entry && directory_entry->hasSharer(sender), "Commit of address(0x%x), which cache %d does not have", address, sender);
+
+   DirectoryBlockInfo* directory_block_info = directory_entry->getDirectoryBlockInfo();
+   DirectoryState::dstate_t curr_dstate = directory_block_info->getDState();
+   LOG_ASSERT_ERROR(curr_dstate == DirectoryState::MODIFIED || curr_dstate == DirectoryState::EXCLUSIVE,
+                    "Commit of address(0x%x), which is not modified: state %u", address, curr_dstate);
+
+   // The sender goes on as the only owner, without modified data. MSI has no such state
+   if (m_protocol == CoherencyProtocol::MSI)
+   {
+      directory_entry->setOwner(INVALID_CORE_ID);
+      directory_block_info->setDState(DirectoryState::SHARED);
+   }
+   else
+      directory_block_info->setDState(DirectoryState::EXCLUSIVE);
+
+   sendDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(),
+                  getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD), shmem_msg->getBlockType());
+}
+
+void
+DramDirectoryCntlr::processPersistReqFromL2Cache(ShmemMsg* shmem_msg)
+{
+   // Goes after the writes that this directory has already sent to each memory controller
+   for (const core_id_t dram_node : m_dram_controller_home_lookup->getCoreList())
+      getMemoryManager()->sendMsg(ShmemMsg::PERSIST_REQ,
+            MemComponent::TAG_DIR, MemComponent::DRAM,
+            shmem_msg->getRequester() /* requester */,
+            dram_node /* receiver */,
+            shmem_msg->getAddress(),
+            shmem_msg->getDataBuf(), shmem_msg->getDataLength(),
+            HitWhere::UNKNOWN,
+            &m_dummy_shmem_perf,
+            ShmemPerfModel::_SIM_THREAD, shmem_msg->getBlockType());
 }
 
 void

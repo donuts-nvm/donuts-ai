@@ -119,7 +119,17 @@ void SniperExceptionHandler::handle_page_fault(FaultCtx &ctx)
         }
     }
 
-    // 1b. The physical memory allocator.
+    // 1b. The NVM of a hybrid main memory, if the program wants this data page there.
+    if (HybridMemory *hybrid = os->getHybridMemory(); hybrid && !ctx.alloc_in.is_instruction)
+    {
+        if (const auto frame = hybrid->allocate(m_core->getThread()->getAppId(), map_address))
+        {
+            ppn = *frame;
+            page_size = BASE_PAGE_SHIFT;
+        }
+    }
+
+    // 1c. The physical memory allocator.
     if (ppn == static_cast<UInt64>(-1))
     {
         const auto &[alloc_ppn, alloc_page_size] = allocator->allocate(FOUR_KIB, map_address, core_id, false, ctx.alloc_in.is_instruction);

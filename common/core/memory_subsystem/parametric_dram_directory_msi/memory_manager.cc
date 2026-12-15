@@ -3,6 +3,7 @@
 #include "cache_base.h"
 #include "nuca_cache.h"
 #include "dram_cache.h"
+#include "hybrid_dram_cntlr.h"
 #include "tiered_dram_cntlr.h"
 #include "simulator.h"
 #include "log.h"
@@ -283,6 +284,9 @@ namespace ParametricDramDirectoryMSI
 				numa_enabled = false;
 			}
 			
+			LOG_ASSERT_ERROR(!(HybridMemory::isEnabled() && (cxl_enabled || numa_enabled)),
+							 "perf_model/hybrid cannot be combined with perf_model/cxl or perf_model/dram/numa");
+
 			if (cxl_enabled || numa_enabled)
 			{
 				m_dram_cntlr = new PrL1PrL2DramDirectoryMSI::TieredDramCntlr(this,
@@ -291,6 +295,13 @@ namespace ParametricDramDirectoryMSI
 				Sim()->getStatsManager()->logTopology("tiered-dram-cntlr", core->getId(), core->getId());
 				LOG_PRINT("Tiered/NUMA DRAM controller enabled for core %d (CXL=%d, NUMA=%d)", 
 				          core->getId(), cxl_enabled, numa_enabled);
+			}
+			else if (HybridMemory::isEnabled())
+			{
+				m_dram_cntlr = new PrL1PrL2DramDirectoryMSI::HybridDramCntlr(this,
+																			   getShmemPerfModel(),
+																			   getCacheBlockSize(), m_dram_controller_home_lookup);
+				Sim()->getStatsManager()->logTopology("hybrid-dram-cntlr", core->getId(), core->getId());
 			}
 			else
 			{
@@ -975,7 +986,7 @@ namespace ParametricDramDirectoryMSI
 		}
 
 		if (m_dram_cntlr_present)
-			m_dram_cntlr->getDramPerfModel()->enable();
+			m_dram_cntlr->enablePerfModel();
 	}
 
 	void
@@ -990,7 +1001,7 @@ namespace ParametricDramDirectoryMSI
 		}
 
 		if (m_dram_cntlr_present)
-			m_dram_cntlr->getDramPerfModel()->disable();
+			m_dram_cntlr->disablePerfModel();
 	}
 
 	void

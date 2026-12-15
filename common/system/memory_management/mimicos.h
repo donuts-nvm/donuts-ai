@@ -14,6 +14,7 @@
 #include "memory_management/policies/kswapd_policy.h"
 #include "hooks_manager.h"
 #include "hugetlbfs/hugetlbfs.h"
+#include "hybrid_memory.h"
 #include "subsecond_time.h"
 #include "fixed_types.h"
 
@@ -204,6 +205,9 @@ public:
     // ============ Memory Allocator ============
     
     PhysicalMemoryAllocator* getMemoryAllocator() { return m_memory_allocator.get(); }
+
+    // DRAM and NVM side by side as main memory; nullptr unless perf_model/hybrid/enabled
+    HybridMemory* getHybridMemory() { return m_hybrid_memory.get(); }
 
     // ============ OS daemons ============
     SniperKcompactd*  getKcompactd()  { return m_kcompactd.get(); }
@@ -616,6 +620,7 @@ private:
         return 0;
     }
     std::unique_ptr<HugeTLBfs> m_hugetlbfs;
+    std::unique_ptr<HybridMemory> m_hybrid_memory;
     // hugePageBlockFor()'s cache: (app_id, block base) -> backed
     std::unordered_map<int, std::unordered_map<IntPtr, bool>> m_hugetlb_blocks;
     

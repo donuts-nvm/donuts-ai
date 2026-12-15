@@ -42,7 +42,16 @@ namespace PrL1PrL2DramDirectoryMSI
                ShmemPerfModel* shmem_perf_model,
                UInt32 cache_block_size,AddressHomeLookup* address_home_lookup);
 
+         // With a given performance model, which it then owns, and object name for its statistics
+         DramCntlr(MemoryManagerBase* memory_manager,
+               ShmemPerfModel* shmem_perf_model,
+               UInt32 cache_block_size, AddressHomeLookup* address_home_lookup,
+               DramPerfModel* dram_perf_model, const String& name);
+
          ~DramCntlr();
+
+         virtual void enablePerfModel() { m_dram_perf_model->enable(); }
+         virtual void disablePerfModel() { m_dram_perf_model->disable(); }
          
          DramPerfModel* getDramPerfModel() { return m_dram_perf_model; }
 

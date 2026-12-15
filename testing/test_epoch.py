@@ -5,6 +5,7 @@ Regression tests for the epoch manager and for the watchdogs that limit epochs.
   unit-*       VersionedDomain alone (testing/epoch/versioned_domain_test.cc):
                every short sequence of operations and long random ones against a
                reference model, and concurrent ones under ThreadSanitizer
+  mechanism-*  the simulator as it is, with each mechanism selected
   domains-*    how [epoch] divides the cores
   scheme-*     epoch_harness.cc inside a real simulation, with the epoch scheme
                of the published mechanisms
@@ -437,6 +438,9 @@ UNIT = {
 }
 
 
+MECHANISMS = {'mechanism-none': 'none', 'mechanism-donuts': 'donuts'}
+
+
 def run_unit(name: str, workdir: pathlib.Path) -> str | None:
     options, args = UNIT[name]
     exe = workdir / name
@@ -455,8 +459,9 @@ def run_unit(name: str, workdir: pathlib.Path) -> str | None:
     return None
 
 
-def build_harness(build: pathlib.Path, workdir: pathlib.Path) -> pathlib.Path:
-    """Link the harness into a copy of the simulator; return its build directory."""
+def build_harness(build: pathlib.Path, workdir: pathlib.Path, harness_source: pathlib.Path | None = None) -> pathlib.Path:
+    """Link a harness (that of the epochs by default) into a copy of the simulator; return its build directory."""
+    harness_source = harness_source or HERE / 'epoch' / 'epoch_harness.cc'
     target = workdir / 'build'
     (target / 'lib').mkdir(parents=True)
     shutil.copytree(build / 'config', target / 'config')
@@ -474,7 +479,7 @@ def build_harness(build: pathlib.Path, workdir: pathlib.Path) -> pathlib.Path:
     compile_command = command(compiled)
     # Without the dependency files, which belong to the build directory
     del compile_command[compile_command.index('-MT'):compile_command.index('-MF') + 2]
-    words = [str(HERE / 'epoch' / 'epoch_harness.cc') if w == str(source) else str(harness) if w == compiled else w
+    words = [str(harness_source) if w == str(source) else str(harness) if w == compiled else w
              for w in compile_command if w != '-MD']
     subprocess.run(words, cwd=build, check=True)
     # ": && <linker> ... && <post-build steps>", relative to the build directory
@@ -554,22 +559,43 @@ def run_case(case: Case, app: pathlib.Path, workdir: pathlib.Path, build: pathli
     return None
 
 
-def run_without_mechanism(app: pathlib.Path, workdir: pathlib.Path, build: pathlib.Path) -> str | None:
-    """The simulator itself, with no mechanism: no epochs at all."""
-    out = workdir / 'without'
-    proc = subprocess.run([str(SNIPER_ROOT / 'run-sniper'), '-d', str(out), '-n', '1', '-c', 'gainestown', '-s', str(FIXTURE),
-                           f'--build-dir={build}', '-g', '--epoch/max_interval_time=1000', '--', str(app)],
+def run_mechanism(mechanism: str, app: pathlib.Path, workdir: pathlib.Path, build: pathlib.Path) -> str | None:
+    """The simulator itself, without the harness: epochs exist only if a mechanism is selected."""
+    interval = 1000
+    out = workdir / f'mechanism-{mechanism}'
+    proc = subprocess.run([str(SNIPER_ROOT / 'run-sniper'), '-d', str(out), '-n', '1', '-c', 'gainestown',
+                           '-c', 'memory_organizations/nvm', '-s', str(FIXTURE),
+                           f'--build-dir={build}', '-g', f'--crash_consistency/mechanism={mechanism}',
+                           '-g', f'--epoch/max_interval_time={interval}', '--', str(app)],
                           text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TIMEOUT_S)
     if proc.returncode:
         return f'exit code {proc.returncode}:\n{proc.stdout[-2000:]}'
-    logs = list(out.rglob('epoch-script.log'))
-    if len(logs) != 1 or logs[0].read_text():
-        return 'epoch events without a mechanism'
-    return 'epoch statistics without a mechanism' if read_stats(out) else None
+    try:
+        logs = list(out.rglob('epoch-script.log'))
+        require(len(logs) == 1, f'{len(logs)} logs')
+        events = [line.split() for line in logs[0].read_text().splitlines()]
+        stats = read_stats(out)
+        if mechanism == 'none':
+            require(not events and not stats, 'epochs without a mechanism')
+            return None
+        # A single domain, whose epoch is committed at each timeout. Only the moment at which it persists varies
+        require(events and events[0] == ['S', '0', '1', '0', '-'], f'first event: {events[:1]}')
+        count = sum(kind == 'T' for kind, *_ in events)
+        expected = [event for k in range(1, count + 1) for event in
+                    (*([kind, '0', str(k), str(k * interval * FS_PER_NS), 'periodic_time'] for kind in 'TEC'),
+                     ['S', '0', str(k + 1), str(k * interval * FS_PER_NS), '-'])]
+        require(count > 10, f'only {count} timeouts')
+        require([event for event in events[1:] if event[0] != 'P'] == expected, 'unexpected events')
+        require([int(eid) for kind, _, eid, *_ in events if kind == 'P'] == list(range(1, count + 1)), 'epochs not persisted')
+        require(stats[('current_eid', 0)] == count + 1 and stats[('persisted_eid', 0)] == count, 'wrong statistics')
+    except CheckFailed as e:
+        return str(e)
+    print(f'    {count} epochs, one at each {interval} ns')
+    return None
 
 
 def main() -> int:
-    names = [*UNIT, 'no-mechanism', *(c.name for c in CASES)]
+    names = [*UNIT, *MECHANISMS, *(c.name for c in CASES)]
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--case', choices=names, help='run a single case')
     ap.add_argument('--build-dir', type=pathlib.Path, default=SNIPER_ROOT / 'build' / 'default',
@@ -594,8 +620,8 @@ def main() -> int:
                 started = time.time()
                 if name in UNIT:
                     reason = run_unit(name, work)
-                elif name == 'no-mechanism':
-                    reason = run_without_mechanism(app, work, build)
+                elif name in MECHANISMS:
+                    reason = run_mechanism(MECHANISMS[name], app, work, build)
                 else:
                     reason = run_case(cases[name], app, work / name, harness)
                 status = 'PASS' if reason is None else 'FAIL'

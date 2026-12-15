@@ -31,6 +31,8 @@ class AddressHomeLookup
       IntPtr getLinearBlock(IntPtr address) const;
       // Within home node, return unique, incrementing address to be used in cache set selection
       IntPtr getLinearAddress(IntPtr address) const;
+      // All the home nodes
+      const std::vector<core_id_t>& getCoreList() const { return m_core_list; }
 
    private:
       UInt32 m_ahl_param;

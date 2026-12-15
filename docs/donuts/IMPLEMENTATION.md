@@ -179,8 +179,9 @@ common/crash_consistency/
 ### 3.1 Seleção do mecanismo
 
 - **No 9.0:** `loadMechanismType` (`mechanism_type.{h,cc}`) lê `crash_consistency/mechanism` (`none`, `donuts`) e
-  `Simulator::getMechanismType()` devolve o valor. `donuts` aborta até existirem os componentes; a chave antiga
-  `general/project_type` também aborta, indicando a nova.
+  `Simulator::getMechanismType()` devolve o valor. `donuts` cria o `EpochManager` e o `CommitCntlr` (4.4). Faltam o *log* e a
+  pausa dos núcleos: não há recuperação e os resultados são otimistas. Um aviso diz isso a cada execução e deve sair
+  quando o mecanismo estiver completo. A chave antiga `general/project_type` aborta, indicando a nova.
 - **Em `a749219`:** `Project` lê `general/project_type` (`baseline`, `donuts`). As fábricas `CacheCntlr::create`,
   `DramCntlr::create` e `Cache::create` escolhem a classe pelo projeto.
 - **Fazer:** concentrar toda a montagem do DONUTS em `DonutsFactory`, chamada pelas fábricas existentes. Acrescentar a
@@ -280,6 +281,11 @@ recuperação. Não o use para isso.
 
 ### 3.6 `NvmTiming`: modelo de bancos e linhas (pré-requisito)
 
+**Estado no 9.0:** existem os modelos `constant`, `readwrite` e `normal` para NVM, com latências de leitura e de
+escrita separadas, fila de escrita opcional e as quatro organizações da Figura 2.1 (`common/performance_model/nvm/`,
+`common/core/memory_subsystem/hybrid/`; ver `INVENTARIO.md`). O modelo de bancos e linhas descrito abaixo **não**
+existe ainda.
+
 **Problema:** os modelos de NVM existentes (`nvm_perf_model_{constant,normal,readwrite}`) calculam a latência como
 fila + transferência + acesso, **sem** bancos, linhas abertas nem localidade no *row buffer*. Sem isso, não é possível
 modelar a regra "*log* antes dos dados" (`subsec:DonutsOrdem`), as ondas da LoW (`subsubsec:DonutsOndas`) nem o custo
@@ -330,6 +336,11 @@ Para cada componente: função, onde fica no hardware, contrato, comportamento e
 
 #### 4.2 `DirtyAwareReplacement`: LRU-R e variantes
 
+**Estado no 9.0:** implementado para as 12 políticas do simulador e usado pela LLC
+(`common/crash_consistency/donuts/cache/replacement_policy/`; ver `INVENTARIO.md`). No lugar da interface proposta abaixo
+como `ICommitTrigger`, a política só responde `needsCommit()`, e o `CommitCntlr` pergunta antes de inserir: o *commit*
+trava todos os conjuntos e não pode começar no meio de uma inserção. O texto abaixo descreve a base 8.1.
+
 - **Hardware:** política de substituição da LLC.
 - **Regra** (`subsec:DonutsLRUR`), ao alocar um bloco:
     1. se houver via livre, usá-la;
@@ -355,6 +366,9 @@ Para cada componente: função, onde fica no hardware, contrato, comportamento e
 
 #### 4.3 `CacheThresholdMonitor`: condição B
 
+**Estado no 9.0:** implementado em `donuts::CommitCntlr` (`findReason`, `trackState`), com contadores incrementais por conjunto
+e para a cache inteira. Ver "*Commit* da época no 9.0" no `INVENTARIO.md`. As notas abaixo descrevem a base 8.1.
+
 - **Existe:** `donuts::LastLevelCache::insertSingleLine` compara `getCapacityUsed()` com `cache_threshold` e pede o
   *commit* com `CACHE_THRESHOLD`.
 - **Conferido:** `getCapacityUsed()` mede **blocos sujos / total** (`a749219` `cache.cc:240-248`; `isDirty()` é
@@ -365,6 +379,11 @@ Para cada componente: função, onde fica no hardware, contrato, comportamento e
 
 #### 4.4 `CommitEngine`: o evento de *commit*
 
+**Estado no 9.0:** implementado como `donuts::CommitCntlr` (`common/crash_consistency/donuts/commit_cntlr.{h,cc}`), com as
+decisões do autor de 15/12/2026: estado `EXCLUSIVE` após o *commit* (R2), núcleos que não esperam as gravações, disparo
+pelo limiar do conjunto, pelo da cache e pelos limites da época, e recolhimento das L1/L2 apenas contado. O protocolo, as travas, as
+restrições e o que falta estão no `INVENTARIO.md`. As notas abaixo descrevem a base 8.1 e o que resta fazer.
+
 - **Hardware:** controlador da LLC.
 - **Regra** (`subsec:DonutsCommit`): marcar todos os blocos sujos para persistência, devolvê-los ao estado limpo **sem
   invalidá-los** e incrementar o EID do sistema.
@@ -372,15 +391,15 @@ Para cada componente: função, onde fica no hardware, contrato, comportamento e
   conjunto do evento), atualiza cada um para `SHARED` e envia `COMMIT_REQ` ao diretório.
   `DramDirectoryCntlr::processCommitFromLLC` grava o bloco na NVM **imediatamente** (`sendDataToDram`) e muda o estado
   do diretório para `SHARED`.
-- **Estado do bloco após o *commit* (R2): `SHARED`**, como em `a749219` (`cache_cntlr.cc:152`). A primeira escrita
-  da época seguinte paga o *upgrade* no diretório; isso é aceito pelo autor.
+- **Estado do bloco após o *commit* (R2, alterada pelo autor em 15/12/2026): `EXCLUSIVE` em MESI e MESIF, `SHARED` em
+  MSI**, na LLC e no diretório. As cópias das L1/L2 ficam em `SHARED`. Assim, a primeira escrita da época seguinte chega à
+  LLC, mas não paga o *upgrade* no diretório. A base (`a749219`, `cache_cntlr.cc:152`) usava `SHARED` sempre.
 - **Envio ao *write buffer* (R1, resposta do autor):**
     - **com *write buffer*:** os blocos sujos são enviados ao *buffer* **à medida que ele tiver entradas livres** e voltam
       a `SHARED`. Os que ainda não couberam ficam pendentes na LLC; a regra 3 de 4.6 e a parada por *buffer* cheio
       tratam deles;
-    - **sem *write buffer*:** os blocos simplesmente voltam a `SHARED`.
-    - `TODO(AUTHOR)`, a confirmar antes da Etapa 3: (a) sem *write buffer*, a escrita na NVM ocorre no próprio *commit*,
-      como em `a749219` (`processCommitFromLLC` → `sendDataToDram`)? (b) com *write buffer*, o bloco pendente passa a
+    - **sem *write buffer*:** a escrita na NVM sai no próprio *commit*, e os núcleos não a esperam (autor, 15/12/2026).
+    - `TODO(AUTHOR)`, a confirmar antes da Etapa 3: (b) com *write buffer*, o bloco pendente passa a
       `SHARED` já no *commit* (com uma marca de "persistência pendente") ou só quando entra no *buffer*? (c) a remoção de
       um bloco pendente pela LRU-R também força seu envio, como a modificação (regra 3)?
 - **Coleta das caches privadas (`subsec:DonutsMulticore`): já existe no Sniper.** Na hierarquia do 9.0, o estado M de
@@ -751,6 +770,9 @@ region_size = ...
 default_mode = low
 ```
 
+No 9.0, a memória principal é escolhida por `perf_model/dram/technology` e as latências ficam em
+`[perf_model/<technology>]`; as chaves `perf_model/nvm/*` acima continuam válidas para o *log*.
+
 Chaves novas propostas: `donuts/persistence = sync|async`, `perf_model/nvm/write_buffer/size`,
 o tipo do modelo de NVM derivado do `ddr` (nome a definir na Etapa 2), os parâmetros de temporização por comando, `perf_model/nvm/low/waves`,
 `perf_model/nvm/row_buffers_per_bank`, `perf_model/epoch_predictor/ratio_threshold`, `donuts/commit_pause_cycles`,
@@ -819,8 +841,8 @@ validação dos orientadores. Implemente-as como descritas, mas sem as apresenta
 
 | #  | Decisão                                                   | Resposta                                                                                         | Onde      |
 |----|-----------------------------------------------------------|--------------------------------------------------------------------------------------------------|-----------|
-| R1 | Envio dos blocos confirmados ao *write buffer*            | à medida que houver entradas livres; sem *write buffer*, os blocos só voltam a `SHARED` (detalhes a confirmar em 4.4) | 4.4, 4.6  |
-| R2 | Estado do bloco após o *commit*                           | `SHARED`, como em `a749219`                                                                      | 4.4       |
+| R1 | Envio dos blocos confirmados ao *write buffer*            | à medida que houver entradas livres; sem *write buffer*, a escrita sai no *commit* (detalhes a confirmar em 4.4) | 4.4, 4.6  |
+| R2 | Estado do bloco após o *commit*                           | `EXCLUSIVE` em MESI/MESIF, `SHARED` em MSI (15/12/2026; antes, `SHARED`)                         | 4.4       |
 | R3 | Base do código                                            | este repositório é a versão final; as versões antigas são a base a portar, testar e validar      | 8, 10     |
 | R4 | Modelo de tempo da NVM                                    | estender o modelo `ddr` do Sniper 9.0 com o que falta à NVM                                      | 3.6       |
 | R5 | Isolamento do *commit* entre núcleos                      | trava global que adquire, em ordem fixa, as travas de todos os conjuntos da LLC                  | 4.4       |

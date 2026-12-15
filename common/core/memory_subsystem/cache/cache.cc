@@ -64,7 +64,8 @@ Cache::Cache(
 	hash_t hash,
 	FaultInjector *fault_injector,
 	AddressHomeLookup *ahl,
-	bool is_tlb, int *page_size, int number_of_page_sizes)
+	bool is_tlb, int *page_size, int number_of_page_sizes,
+	const SetCreator &create_set)
 	: CacheBase(name, num_sets, associativity, cache_block_size, hash, ahl),
 	  m_enabled(false),
 	  m_num_accesses(0),
@@ -112,7 +113,7 @@ Cache::Cache(
 	reuse_levels[1] = 10;
 	reuse_levels[2] = 20;
 
-	m_set_info = CacheSet::createCacheSetInfo(name, cfgname, core_id, replacement_policy, m_associativity);
+	m_set_info = create_set ? nullptr : CacheSet::createCacheSetInfo(name, cfgname, core_id, replacement_policy, m_associativity);
 	m_sets = new CacheSet *[m_num_sets];
 	m_fake_sets = nullptr; // Only allocate for L2 with metadata passthrough
 	
@@ -122,7 +123,8 @@ Cache::Cache(
 	
 	for (UInt32 i = 0; i < m_num_sets; i++)
 	{
-		m_sets[i] = CacheSet::createCacheSet(cfgname, core_id, replacement_policy, m_cache_type, m_associativity, m_blocksize, m_set_info);
+		m_sets[i] = create_set ? create_set(i)
+							   : CacheSet::createCacheSet(cfgname, core_id, replacement_policy, m_cache_type, m_associativity, m_blocksize, m_set_info);
 	}
 
 	if (name == "L2" && metadata_passthrough_loc > 2)

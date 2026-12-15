@@ -511,6 +511,17 @@ UInt64 MagicServer::Magic_unlocked(thread_id_t thread_id, core_id_t core_id, UIn
          }
          return 0;
       }
+      case SIM_CMD_PLACE_IN_DRAM:
+      case SIM_CMD_PLACE_IN_NVM:
+      {
+         // With a single kind of main memory there is nothing to choose: the same program runs on any
+         HybridMemory *hybrid = Sim()->getMimicOS()->getHybridMemory();
+         if (!hybrid)
+            return 1;
+         hybrid->place(Sim()->getThreadManager()->getThreadFromID(thread_id)->getAppId(), arg0, arg1,
+                       cmd == SIM_CMD_PLACE_IN_NVM ? HybridMemory::Memory::NVM : HybridMemory::Memory::DRAM);
+         return 0;
+      }
       case SIM_CMD_ROI_EXPECT:
          return roiExpect(arg0);
       case SIM_CMD_THREAD_ROI_START:

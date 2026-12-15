@@ -14,6 +14,7 @@ Usage:
 
 import argparse
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,23 +26,29 @@ from common.runlog import RunLog
 
 SNIPER_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TIMEOUT_S = 300
+INCOMPLETE = 'only the epochs and their commits are modelled so far'
 
 
 class Case(NamedTuple):
     name: str
     config: str             # contents of the .cfg passed with -c
     error: str | None       # text the run must abort with; None = must complete
+    selected: str = 'none'  # mechanism that a completed run must record in sim.cfg
 
 
 def mechanism(value: str) -> str:
     return f'[crash_consistency]\nmechanism = {value}\n'
 
 
+NVM = '[perf_model/dram]\ntechnology = pcm\n'     # which DONUTS needs
+
 CASES = [
     Case('default', '', None),
     Case('none', mechanism('none'), None),
     Case('none-quoted', mechanism('"none"'), None),
-    Case('donuts', mechanism('donuts'), "'donuts' is not implemented yet"),
+    Case('donuts', mechanism('donuts') + NVM, None, 'donuts'),
+    Case('donuts-quoted', mechanism('"donuts"') + NVM, None, 'donuts'),
+    Case('donuts-wrong-case', mechanism('DONUTS'), "Invalid crash_consistency/mechanism: 'DONUTS'"),
     Case('empty', mechanism(''), "Invalid crash_consistency/mechanism: ''"),
     Case('null', mechanism('null'), "Invalid crash_consistency/mechanism: 'null'"),
     Case('baseline', mechanism('baseline'), "Invalid crash_consistency/mechanism: 'baseline'"),
@@ -73,8 +80,11 @@ def run_case(case: Case, workdir: pathlib.Path, extra_args: list[str]) -> str | 
         if not saved.exists():
             return f'{saved} not written'
         section = saved.read_text().partition('[crash_consistency]')[2].partition('[')[0]
-        if 'none' not in section:
-            return 'sim.cfg does not record crash_consistency/mechanism = none'
+        if not re.search(rf'^mechanism\s*=\s*"?{case.selected}"?\s*$', section, re.M):
+            return f'sim.cfg does not record crash_consistency/mechanism = {case.selected}'
+        # Until DONUTS is complete, its results must not be taken for those of the mechanism
+        if (INCOMPLETE in proc.stdout) != (case.selected == 'donuts'):
+            return f'warning "{INCOMPLETE}" missing or undue'
         return None
 
     if proc.returncode == 0:

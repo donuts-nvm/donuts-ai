@@ -1,4 +1,5 @@
 #include "dram_cntlr_interface.h"
+#include "commit_cntlr.h"
 #include "memory_manager.h"
 #include "shmem_msg.h"
 #include "shmem_perf.h"
@@ -48,6 +49,10 @@ void DramCntlrInterface::handleMsgFromTagDirectory(core_id_t sender, PrL1PrL2Dra
 
          break;
       }
+
+      case PrL1PrL2DramDirectoryMSI::ShmemMsg::PERSIST_REQ:
+         donuts::CommitCntlr::handlePersistReq(shmem_msg->getDataBuf(), shmem_msg->getDataLength());
+         break;
 
       default:
          LOG_PRINT_ERROR("Unrecognized Shmem Msg Type: %u", shmem_msg_type);

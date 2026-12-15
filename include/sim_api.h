@@ -76,6 +76,10 @@
 // vlenb, AArch64 SVE vg * 8): the simulator refuses a run whose
 // configuration models another width (the QEMU plugin sends it)
 #define SIM_CMD_VECTOR_BYTES 29
+/* Hybrid main memory (perf_model/hybrid): where the data of a range of
+   addresses goes.  arg0 = address, arg1 = bytes, both multiples of 4 KB. */
+#define SIM_CMD_PLACE_IN_DRAM 30
+#define SIM_CMD_PLACE_IN_NVM 31
 
 #define SIM_OPT_INSTRUMENT_DETAILED 0
 #define SIM_OPT_INSTRUMENT_WARMUP 1
@@ -253,6 +257,10 @@
 #define SimMarker(arg0, arg1) SimMagic2(SIM_CMD_MARKER, arg0, arg1)
 #define SimNamedMarker(arg0, str) SimMagic2(SIM_CMD_NAMED_MARKER, arg0, (unsigned long)(str))
 #define SimUser(cmd, arg) SimMagic2(SIM_CMD_USER, cmd, arg)
+/* Mark a range before touching it: a page is placed at its first access and
+   does not move.  Returns 0, or 1 if the main memory is not a hybrid one. */
+#define SimPlaceInDram(address, size) SimMagic2(SIM_CMD_PLACE_IN_DRAM, (unsigned long)(address), (unsigned long)(size))
+#define SimPlaceInNvm(address, size) SimMagic2(SIM_CMD_PLACE_IN_NVM, (unsigned long)(address), (unsigned long)(size))
 #define SimSetInstrumentMode(opt) SimMagic1(SIM_CMD_INSTRUMENT_MODE, opt)
 #define SimInSimulator() (SimMagic0(SIM_CMD_IN_SIMULATOR) != SIM_CMD_IN_SIMULATOR)
 #define SimStartProcess(message) SimMagic1(SIM_CMD_START_PROCESS, message)

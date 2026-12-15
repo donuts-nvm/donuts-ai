@@ -48,6 +48,138 @@ repositório. Consulte-a junto com esta.
 | `WriteBufferPerfModel` | `common/performance_model/write_buffer_perf_model.*` | existe | ver D3; em `donuts_7.4`, o *write buffer* é a divisão do atraso de fila (`nvm_perf_model_constant.cc`, "FIX-ME: Gambiarra") |
 | `HOOK_EPOCH_PERSISTED` | `common/system/hooks_manager.h` | declarado, **nunca emitido** | |
 
+## Consultas de estatísticas no 9.0
+
+- `common/crash_consistency/system_stats.h` e `system_stats_base.h` expõem consultas sem registrar
+  métricas novas: tempo global, tempos simulado/de usuário, instruções, ciclos, EID corrente e
+  acessos agregados de leitura/escrita à DRAM; tempos, instruções, ciclos e EID também podem ser
+  consultados por core e em resumos.
+- A consulta de DRAM soma as métricas que existem; slots de core sem controlador/métrica contam como
+  zero, como no helper do fork 8.1. Isso cobre `DramCntlr`, não `TieredDramCntlr`/NUMA.
+  `getEpochId` consulta o controlador do domínio e retorna zero quando não há `EpochManager`.
+- Não foram portados `getProgramCounter`, `getLastPCtoDCache` nem as estruturas correspondentes:
+  o `Core` 9.0 atual não fornece esses valores. Também não foram portadas as consultas de NVM/log ou
+  o agregado DRAM+NVM, pois não há métricas atuais de `nvm.reads`, `nvm.writes` e `nvm.logs` para
+  alimentá-las.
+
+## Memória principal no 9.0: NVM e organizações da Figura 2.1
+
+Implementado neste repositório em 15/12/2026; suíte `make regress_nvm`.
+
+**Modelo de tempo** (`common/performance_model/nvm/`), escolhido por `perf_model/dram/technology`
+(`dram`, o padrão, usa os modelos originais). As latências de leitura e de escrita vêm da seção
+`[perf_model/<technology>]`; os valores são os da Tabela 2.3 da tese (`2-revisao.tex:305-328`), e o de
+`nvm` é o da PCM (50/500 ns), por decisão do autor. `perf_model/dram/type` escolhe entre `constant` (uma
+fila), `readwrite` (duas filas) e `normal` (latência sorteada); `ddr` e `cxl` são recusados com NVM.
+
+**Fila de escrita** (`nvm_write_queue.*`, `[perf_model/dram/write_queue]`, desligada em `base.cfg`). O
+diretório descarta a latência de escrita (`dram_cntlr_interface.cc:45-47`): sem a fila, ela só aparece em
+`dram.total-write-access-latency` e quase não altera o tempo simulado. A fila cheia bloqueia o
+controlador, leituras inclusive, até a escrita mais antiga terminar.
+
+**Organizações** (`config/memory_organizations/`; a (b) e a (d) ligam a fila de escrita, e a (c) a herda da (b)):
+
+| Figura 2.1 | Configuração | Estatísticas |
+|---|---|---|
+| (a) DRAM | `dram` (igual ao padrão) | `dram.*` |
+| (b) NVM | `nvm` | `dram.*` (é a memória principal) |
+| (c) DRAM como cache da NVM | `dram-cache` | DRAM em `dram-cache.*`; NVM em `dram.*` |
+| (d) DRAM e NVM lado a lado | `hybrid` | DRAM em `dram.*`; NVM em `nvm.*`; páginas em `hybrid-memory.*` |
+
+Na (d), `common/core/memory_subsystem/hybrid/`, cada memória tem o seu controlador e a sua largura de banda. O
+programa marca regiões com `SimPlaceInNvm` e `SimPlaceInDram` (`include/sim_api.h`, múltiplos de 4 KB) e
+`perf_model/hybrid/default_memory` define o destino do resto.
+
+Limitações:
+
+- sem bancos nem linhas (R4, `IMPLEMENTATION.md` §3.6) e sem *log*; a junção de escritas da fila ignora a
+  época, o que precisa mudar antes de usá-la no DONUTS (ver D3);
+- na (d): a página é alocada no primeiro acesso e não migra, logo a marcação vem antes dele; instruções e
+  tabelas de páginas ficam na DRAM; as duas memórias usam o mesmo `type`; o `HitWhere` é `DRAM` para
+  ambas, então a pilha de CPI não as separa; exige tradução de endereços com o alocador `baseline`, e
+  CXL, NUMA, virtualização, MimicOS em espaço de usuário e hugetlbfs são recusados;
+- `system_stats.h::getDramAccesses` soma só `dram.*`: na (b) são acessos à NVM, e na (d) não inclui `nvm.*`.
+
+## Políticas de substituição do DONUTS no 9.0
+
+Implementadas em 15/12/2026, em `common/crash_consistency/donuts/cache/replacement_policy/`; suíte
+`make regress_replacement`. A LLC as usa quando `mechanism = donuts` (seção seguinte).
+
+- `DirtyAwareCacheSet` aplica a regra comum: via livre; senão, a vítima é um bloco limpo; com o limiar atingido,
+  `needsCommit()` avisa que a época precisa ser confirmada antes da inserção. Cada política só define o critério entre os candidatos.
+- Cobre as 12 políticas do 9.0: `lru` (LRU-R), `lru_qbs`, `mru`, `nmru`, `nru`, `plru`, `srrip`, `srrip_qbs`, `random`,
+  `round_robin`, `mplru` e `chirp`. As estatísticas são as das classes originais.
+- Limiar: `<cache>/cache_set_threshold`, fração em (0, 1], 1 se ausente; arredonda para cima (o 8.1 truncava).
+- Reescritas a partir da ideia, não portadas. D1 e D2 não existem aqui e têm teste próprio.
+- Sem blocos sujos, removem o mesmo que a original, com duas exceções: `random` (a original usa a hora como semente;
+  aqui a semente é fixa) e `round_robin` quando há via livre fora da vez (a original remove um bloco válido).
+- Se todos os blocos limpos estiverem em `SHARED_UPGRADING`, também pedem o *commit*, pois não há o que remover.
+- `plru` só aceita 4 ou 8 vias, como a original: não serve à LLC de 16 vias da `gainestown`.
+
+Peculiaridades das originais, mantidas para que a comparação com o baseline isole o efeito dos blocos sujos:
+a `nru` limpa as marcas após tantos acessos quantas são as vias, repetidos ou não (`cache_set_nru.cc`,
+`m_num_bits_set`); as reservas de vias da `mplru` (níveis 4 e 5) removem o mesmo que o nível 3; a `chirp`, fora da TLB,
+não recebe o PC, e o preditor fica com um único contador.
+
+## *Commit* da época no 9.0
+
+Implementado em 15/12/2026: `donuts::CommitCntlr`, em `common/crash_consistency/donuts/commit_cntlr.{h,cc}`; suíte
+`make regress_commit`. Uso: `-c memory_organizations/nvm -g --crash_consistency/mechanism=donuts`.
+
+Disparo:
+
+- **conjunto:** a LLC vai inserir um bloco e o conjunto, sem via livre, atingiu `cache_set_threshold`
+  (`prepareInsertion`, chamado em `handleMsgFromDramDirectory` antes da inserção);
+- **cache inteira** (condição B): a LLC vai inserir um bloco, mesmo com via livre no conjunto, e os blocos sujos são ao
+  menos `cache_threshold` do total de blocos (fração em (0, 1], 0,75 se ausente; arredonda para cima). Se as duas
+  condições valem, a razão registrada é a do conjunto;
+- **tempo ou instruções:** `epoch/max_interval_time` e `epoch/max_interval_instructions` (`HOOK_EPOCH_TIMEOUT`).
+
+Passos, com todos os conjuntos travados:
+
+1. as cópias das L1/L2 passam a S e entregam à LLC o valor novo, se o tiverem;
+2. cada bloco M da LLC vai ao diretório em `COMMIT_REQ`, e de lá à NVM; ninguém espera a gravação. O envio
+   começa no conjunto que atingiu o limiar (no conjunto 0, se foi um limite da época) e segue em sequência;
+3. o bloco continua na LLC, em E (S em MSI), e o diretório acompanha;
+4. `PERSIST_REQ` segue atrás da última escrita; ao chegar ao controlador da NVM, a época é dada por persistida.
+
+Contagem dos blocos sujos (resolve o D10): cada conjunto tem seu contador (`DirtyAwareCacheSet`) e a LLC tem a soma; nada é
+recontado na inserção. Só `CommitCntlr::trackState` os altera, os dois juntos, e quem muda o estado de um bloco da LLC tem
+de chamá-lo, com o conjunto travado. Os lugares, todos em `parametric_dram_directory_msi/cache_cntlr.cc`:
+
+- `setCacheState`: a inserção, o *upgrade* em curso e a limpeza feita pelo próprio *commit*;
+- `processShmemReqFromPrevCache`: a passagem silenciosa de E para M;
+- `updateCacheBlock`: o *upgrade* respondido pelo diretório, a perda do bloco e o rebaixamento.
+
+Os demais pontos que escrevem M não ocorrem com o DONUTS: cache perfeita e `direct_access` são recusados, e
+`markMMUPayloadDirty` (`cache_cntlr.h`, usado só pelo `TemporalPTEPrefetcher` com a gravação de *payloads*, que nenhum `.cfg`
+liga) encerra a simulação com erro, porque suja um bloco da L2 sem trava e sem avisar a LLC nem o diretório. Um ponto novo
+que mude o estado sem avisar é denunciado: o *commit* percorre todos os blocos e exige que cada contador termine em zero.
+
+Travas: o *commit* solta a trava do próprio conjunto, toma todas em ordem crescente, confere de novo e, ao fim, solta
+todas menos a sua. Ninguém espera um *commit* segurando uma trava. Os *hooks* `EPOCH_END` e `EPOCH_COMMITTED` rodam com a
+hierarquia parada: não podem acessar a memória nem esperar por outro núcleo.
+
+Estatísticas: `commit.blocks` (gravados na NVM), `commit.blocks-collected` (valor novo vindo de uma L1/L2) e
+`epoch.commits-<razão>`. O `coherency-downgrades` das L1/L2 passa a incluir os do *commit*.
+
+Recusa, com erro: memória principal que não seja NVM, NUCA, DRAM como cache da NVM, memória híbrida, `direct_access`, LLC
+*write-through* ou perfeita, mais de uma LLC e mais de um domínio de épocas.
+
+Limitações:
+
+- sem *log*, não há recuperação: uma queda no meio do *commit* deixa a NVM com parte da época;
+- desempenho otimista: não se cobram a pausa dos núcleos, o recolhimento das L1/L2 (só contado) nem a leitura da LLC;
+- se o diretório remove a entrada de um bloco M, o Sniper grava o bloco no meio da época (`processNullifyReq`); com um
+  diretório menor que a LLC isso é frequente, e o *log* terá de cobri-lo;
+- `EPOCH_PERSISTED` ocorre quando o controlador recebe a última escrita, não quando ela termina nas células;
+- a fila de escrita da NVM pode juntar escritas de épocas diferentes (`perf_model/dram/write_queue/merging`);
+- os núcleos não esperam as gravações, mas a fila de escrita cheia bloqueia as leituras. O valor `parallel_writes = 1`
+  de `[perf_model/dram/write_queue]` não tem fonte e limita a PCM a 64 B a cada 500 ns (128 MB/s). FFT `-m 14`, época de
+  100 µs, tempo simulado: 4,43 ms sem o mecanismo; com ele, 13,56 ms (1 gravação por vez), 5,17 ms (8), 4,55 ms (32) e
+  4,46 ms (sem a fila). `TODO(AUTHOR)`: definir o paralelismo antes de medir desempenho;
+- não implementado: envio a partir dos conjuntos mais cheios (`fullest_first`).
+
 ## Defeitos conhecidos
 
 Estado: **R** = reproduzido; **L** = confirmado por leitura do código, sem execução.
@@ -64,6 +196,12 @@ Estado: **R** = reproduzido; **L** = confirmado por leitura do código, sem exec
 | D8 | `cache_cntlr.cc`, `dram_directory_cntlr.cc`, `epoch_cntlr.cc` | `printf` a cada *commit* e a cada bloco, inclusive a cache inteira (`printCache`): custa tempo de simulação e polui a saída. | L |
 | D9 | `donuts/cache/cache_cntlr.cc::checkpoint` | Sem blocos sujos, o *timeout* não faz *commit* nem reinicia o *watchdog*, que volta a disparar a cada verificação periódica. Pergunta ao autor: uma época sem escritas deve ser encerrada? | L |
 | D10 | `last_level_cache.cc::insertSingleLine` | `getCapacityUsed()` percorre todos os conjuntos e vias **a cada inserção na LLC** (O(conjuntos×vias) no caminho crítico da simulação). Mantenha um contador incremental de blocos sujos. | L |
+| D11 | `system_stats.h::getCycles` | Divide o tempo global pelo período DVFS **atual**, não integra mudanças de frequência. Ex.: 10 ns a 1 GHz e depois 10 ns a 2 GHz resultam em 40 pelo getter, mas 30 ciclos acumulados. | L |
+| D12 | `system_stats.h::getSimTime/getUserTime` | Leem `ShmemPerfModel`, atualizado pelos caminhos de memória, não o tempo de execução do `PerformanceModel`. Uma fase só de computação pode avançar o core e deixar esses valores inalterados. | L |
+| D13 | `system_stats.h::getDramAccesses` | Lê `dram.reads/writes`. `TieredDramCntlr` herda esses contadores, mas atualiza `tierN_*` ou `numa_node*`; nessa configuração o getter reporta zero apesar dos acessos. | L |
+| D14 | Consultas de `system_stats.h` | Não formam snapshot sincronizado: instruções, tempos SHMEM, métricas DRAM e tempo global são campos não atômicos/sem lock. Chamadas concorrentes, por exemplo de um hook de época enquanto outros cores executam, podem ler estado inconsistente ou causar data race. | L |
+| D15 | `system_stats.h::getInstructionsSummary` | IDs repetidos são somados repetidamente por `getTotalInstructions`, mas colapsados no mapa de `getInstructionsPerCore`; com `{0, 0}`, o total do resumo difere da soma pedida. | L |
+| D16 | `replacement_policy/cache_set_{mru,nmru,nru,plru,random,round_robin,srrip}.cc` (8.1) | Escolhem a vítima **antes** de verificar o limiar. Com todos os blocos sujos, MRU, NMRU e NRU abortam e Random e Round-Robin entram em recursão sem fim; PLRU e SRRIP abortam assim que o critério aponta um bloco sujo. Não afetavam resultados: a fábrica só aceita a LRU. Não existe na versão do 9.0. | L |
 
 Pendências registradas na própria tese, que não se repetem aqui: Cap. 4, marcadores `AUTHOR_INPUT`
 (regra de remodificação da LoR, ondas da LoW, ordem FIFO do *write buffer*, preditor), e Cap. 5,

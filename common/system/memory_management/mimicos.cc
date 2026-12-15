@@ -134,6 +134,9 @@ MimicOS::MimicOS(bool is_guest)
 #endif
     }
     
+    if (!m_is_guest)
+        m_hybrid_memory = HybridMemory::create();
+
     // Page fault latency
     m_page_fault_latency = ComponentLatency(
         Sim()->getDvfsManager()->getGlobalDomain(),

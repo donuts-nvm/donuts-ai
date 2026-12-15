@@ -36,6 +36,10 @@ namespace PrL1PrL2DramDirectoryMSI
             DRAM_WRITE_REQ,
             // DRAM > tag directory
             DRAM_READ_REP,
+            // Cache > tag directory, commit of an epoch (donuts::CommitCntlr)
+            COMMIT_REQ,    // a modified block is written to memory and becomes clean, but the cache keeps it
+            // Cache > tag directory > DRAM
+            PERSIST_REQ,   // follows the last write of the epoch on each path
 
             MAX_MSG_TYPE = NULLIFY_REQ,
             NUM_MSG_TYPES = MAX_MSG_TYPE - MIN_MSG_TYPE + 1

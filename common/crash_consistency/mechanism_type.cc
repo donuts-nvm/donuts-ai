@@ -19,10 +19,8 @@ parseMechanismType(const std::string_view name)
    if (name == "none")
       return MechanismType::NONE;
 
-   // Running without the mechanism would produce baseline results labelled as DONUTS.
-   // Return MechanismType::DONUTS here once its components exist.
    if (name == "donuts")
-      return std::unexpected(std::format("{}: 'donuts' is not implemented yet", MECHANISM_KEY));
+      return MechanismType::DONUTS;
 
    return std::unexpected(std::format("Invalid {}: '{}' (expected: none, donuts)", MECHANISM_KEY, name));
 }
@@ -35,6 +33,11 @@ loadMechanismType(config::Config& cfg)
    const String value = cfg.hasKey(MECHANISM_KEY) ? cfg.getString(MECHANISM_KEY) : "none";
    const auto type    = parseMechanismType({ value.data(), value.size() });
    LOG_ASSERT_ERROR(type.has_value(), "%s", type.error().c_str());
+
+   // Remove once the mechanism is complete: until then its results are optimistic
+   if (*type == MechanismType::DONUTS)
+      LOG_PRINT_WARNING("%s = donuts: only the epochs and their commits are modelled so far, without the log and the pause of the cores",
+                        MECHANISM_KEY);
 
    return *type;
 }

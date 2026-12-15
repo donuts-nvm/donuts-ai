@@ -438,6 +438,12 @@ namespace ParametricDramDirectoryMSI
 			/* Master cache */
 			m_master = new CacheMasterCntlr(name, core_id, cache_params.outstanding_misses);
 			m_master->m_next_level_mshrs = mem_component == MemComponent::L2_CACHE && cache_params.outstanding_misses > 0;
+			Cache::SetCreator create_set;
+			if (is_last_level_cache && Sim()->getMechanismType() == crash_consistency::MechanismType::DONUTS)
+			{
+				m_master->m_commit_cntlr = std::make_unique<donuts::CommitCntlr>(*this, name, cache_params);
+				create_set = [this](UInt32 set_index) { return m_master->m_commit_cntlr->createCacheSet(set_index); };
+			}
 			m_master->m_cache = new Cache(name,
 										  "perf_model/" + cache_params.configName,
 										  m_core_id,
@@ -449,7 +455,8 @@ namespace ParametricDramDirectoryMSI
 										  CacheBase::parseAddressHash(cache_params.hash_function),
 										  Sim()->getFaultinjectionManager()
 											  ? Sim()->getFaultinjectionManager()->getFaultInjector(m_core_id_master, mem_component)
-											  : NULL);
+											  : NULL,
+										  NULL, false, NULL, 0, create_set);
 
 			m_master->m_prefetcher = Prefetcher::createPrefetcher(cache_params.prefetcher, cache_params.configName, m_core_id, m_shared_cores);
 
@@ -1694,6 +1701,8 @@ namespace ParametricDramDirectoryMSI
 					hit_where = HitWhere::where_t(m_mem_component);
 					MYLOG("Silent upgrade from E -> M for address %lx", address);
 					cache_block_info->setCState(CacheState::MODIFIED);
+					if (m_master->m_commit_cntlr)
+						m_master->m_commit_cntlr->trackState(address, CacheState::EXCLUSIVE, CacheState::MODIFIED);
 				}
 				else if (m_master->m_dram_cntlr)
 				{
@@ -2080,6 +2089,8 @@ namespace ParametricDramDirectoryMSI
 	CacheCntlr::setCacheState(IntPtr address, CacheState::cstate_t cstate)
 	{
 		SharedCacheBlockInfo *cache_block_info = getCacheBlockInfo(address);
+		if (m_master->m_commit_cntlr)
+			m_master->m_commit_cntlr->trackState(address, cache_block_info->getCState(), cstate);
 		cache_block_info->setCState(cstate);
 		return cache_block_info;
 	}
@@ -2440,6 +2451,8 @@ namespace ParametricDramDirectoryMSI
 		current_cstate = (cache_block_info) ? cache_block_info->getCState() : CacheState::INVALID;
 		LOG_ASSERT_ERROR((current_cstate == CacheState::INVALID) || (current_cstate == new_cstate) || !m_coherent,
 						 "state didn't change as we wanted: %c instead of %c", CStateString(current_cstate), CStateString(new_cstate));
+		if (m_master->m_commit_cntlr)
+			m_master->m_commit_cntlr->trackState(address, old_cstate, current_cstate);
 		if (out_buf && !buf_written)
 		{
 			MYLOG("cache_block_info: %c", cache_block_info ? 'y' : 'n');
@@ -2600,6 +2613,10 @@ namespace ParametricDramDirectoryMSI
 
 		acquireStackLock(address);
 		MYLOG("begin");
+
+		// These insert a block, and the set may be full of modified ones
+		if (m_master->m_commit_cntlr && (shmem_msg_type == PrL1PrL2DramDirectoryMSI::ShmemMsg::EX_REP || shmem_msg_type == PrL1PrL2DramDirectoryMSI::ShmemMsg::SH_REP))
+			m_master->m_commit_cntlr->prepareInsertion(address, requester, getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD));
 
 		switch (shmem_msg_type)
 		{

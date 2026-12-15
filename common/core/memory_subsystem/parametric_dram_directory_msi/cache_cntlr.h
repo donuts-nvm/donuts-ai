@@ -2,6 +2,7 @@
 
 #include "core.h"
 #include "cache.h"
+#include "commit_cntlr.h"
 #include "prefetcher.h"
 #include "shared_cache_block_info.h"
 #include "address_home_lookup.h"
@@ -170,6 +171,8 @@ namespace ParametricDramDirectoryMSI
          UInt32 m_log_blocksize;
          UInt32 m_num_sets;
 
+         std::unique_ptr<donuts::CommitCntlr> m_commit_cntlr;   // only in the last-level cache, with crash_consistency/mechanism = donuts
+
          std::deque<IntPtr> m_prefetch_list;
          SubsecondTime m_prefetch_next;
 
@@ -250,6 +253,7 @@ namespace ParametricDramDirectoryMSI
          ~CacheMasterCntlr();
 
          friend class CacheCntlr;
+         friend class donuts::CommitCntlr;
    };
 
    class CacheCntlr : ::CacheCntlr, public MMUCacheInterface
@@ -433,6 +437,8 @@ namespace ParametricDramDirectoryMSI
           * it back.  A miss does not fetch. */
          int markMMUPayloadDirty(IntPtr cache_address) override
          {
+            LOG_ASSERT_ERROR(!lastLevelCache()->m_master->m_commit_cntlr,
+                             "DONUTS does not support the writeback of MMU payloads: it modifies a block that the last-level cache and the directory take for clean");
             SharedCacheBlockInfo* info = getCacheBlockInfo(cache_address);
             if (!info || info->getCState() == CacheState::INVALID)
                return 0;
@@ -592,6 +598,7 @@ namespace ParametricDramDirectoryMSI
          void disable() { m_master->m_cache->disable(); }
 
          friend class CacheCntlrList;
+         friend class donuts::CommitCntlr;
          friend class MemoryManager;
    };
 
