@@ -171,3 +171,6 @@ test/signal/
 *.sift
 *.vma
 __pycache__/
+
+# Reference clones and local traces (see .claude/skills/sniper-codebase-investigation)
+.refs/
