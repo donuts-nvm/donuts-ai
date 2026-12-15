@@ -55,7 +55,7 @@ include(SniperDependencies)
 # trace frontend has no business depending on.
 add_library(sniper_base INTERFACE)
 
-target_compile_features(sniper_base INTERFACE cxx_std_20)
+target_compile_features(sniper_base INTERFACE cxx_std_23)
 
 target_compile_options(sniper_base INTERFACE
   -Wall -Wextra -Wcast-align

@@ -90,7 +90,7 @@ namespace ParametricDramDirectoryMSI
             // bandwidth a walk costs, split by demand and prefetch walks
             UInt64 beyond_l2_fetches_demand;
             UInt64 beyond_l2_fetches_prefetch;
-        } walker_stats;
+        } walker_stats{};
 
         UInt32 m_num_numa_nodes;
         bool m_numa_enabled;
@@ -105,7 +105,7 @@ namespace ParametricDramDirectoryMSI
         struct{
             UInt64 memory_accesses;
             UInt64 memory_accesses_before_filtering;
-        } stats;
+        } stats{};
 
     public:
         struct translationPacket

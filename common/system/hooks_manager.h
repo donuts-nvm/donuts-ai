@@ -5,8 +5,10 @@
 #include "subsecond_time.h"
 #include "thread_manager.h"
 
+#include <array>
 #include <vector>
-#include <unordered_map>
+
+struct CommitRequest;
 
 class HookType
 {
@@ -39,20 +41,17 @@ public:
       HOOK_APPLICATION_ROI_END,   // none                            ROI end, always triggers
       HOOK_SIGUSR1,             // none                              Sniper process received SIGUSR1
       HOOK_MIMICOS_EVENT,       // HooksManager::MimicOSEvent        An event was posted to a core's MimicOS queue, or a kernel worker switched to an application thread
+      HOOK_WATCHDOG_TIME,       // SubsecondTime current_time        Interval watchdog/interval_time elapsed
+      HOOK_WATCHDOG_INS,        // UInt64 icount                     Interval watchdog/interval_instructions elapsed (icount: all cores)
+      HOOK_EPOCH_START,         // HooksManager::Epoch               An epoch became the current one of its domain
+      HOOK_EPOCH_END,           // HooksManager::Epoch               The current epoch is about to end
+      HOOK_EPOCH_COMMITTED,     // HooksManager::Epoch               The epoch ended, but may not be in the NVM yet
+      HOOK_EPOCH_PERSISTED,     // HooksManager::Epoch               The epoch and all the previous ones are in the NVM
+      HOOK_EPOCH_TIMEOUT,       // HooksManager::Epoch               The current epoch reached (a multiple of) its maximum interval
       HOOK_TYPES_MAX
    };
    static const char* hook_type_names[];
 };
-
-namespace std
-{
-   template <> struct hash<HookType::hook_type_t> {
-      size_t operator()(const HookType::hook_type_t & type) const {
-         //return std::hash<int>(type);
-         return (int)type;
-      }
-   };
-}
 
 class HooksManager
 {
@@ -68,8 +67,6 @@ public:
    struct HookCallback {
       HookCallbackFunc func;
       UInt64 arg;
-      HookCallbackOrder order;
-      HookCallback(HookCallbackFunc _func, UInt64 _arg, HookCallbackOrder _order) : func(_func), arg(_arg), order(_order) {}
    };
    typedef struct {
       thread_id_t thread_id;
@@ -100,15 +97,41 @@ public:
       UInt64 arg;             // The event's first argument: app thread id, fault address, ...
       subsecond_time_t time;  // The core's time
    } MimicOSEvent;
+   typedef struct {
+      UInt32 domain_id;       // Versioned domain (group of cores) of the epoch
+      UInt64 eid;             // Epoch number
+      const CommitRequest *request; // What ends the epoch; null for HOOK_EPOCH_START and HOOK_EPOCH_PERSISTED
+      subsecond_time_t time;  // Global time; the same for the commit of an epoch and the start of the next one
+   } Epoch;
 
-   HooksManager();
    void init();
    void fini();
    void registerHook(HookType::hook_type_t type, HookCallbackFunc func, UInt64 argument, HookCallbackOrder order = ORDER_NOTIFY_PRE);
+   void unregisterHook(HookType::hook_type_t type, HookCallbackFunc func, UInt64 argument);
    SInt64 callHooks(HookType::hook_type_t type, UInt64 argument, bool expect_return = false);
 
+   // Register a member function void(UInt64), as in registerHook<&Foo::bar>(type, this)
+   template <auto Method, typename T>
+   void registerHook(HookType::hook_type_t type, T *object, HookCallbackOrder order = ORDER_NOTIFY_PRE)
+   {
+      registerHook(type, &callMethod<Method, T>, reinterpret_cast<UInt64>(object), order);
+   }
+   template <auto Method, typename T>
+   void unregisterHook(HookType::hook_type_t type, T *object)
+   {
+      unregisterHook(type, &callMethod<Method, T>, reinterpret_cast<UInt64>(object));
+   }
+
 private:
-   std::unordered_map<HookType::hook_type_t, std::vector<HookCallback> > m_registry;
+   // Callbacks by hook type and order, so that callHooks() visits only the ones it calls
+   std::array<std::array<std::vector<HookCallback>, NUM_HOOK_ORDER>, HookType::HOOK_TYPES_MAX> m_registry;
+
+   template <auto Method, typename T>
+   static SInt64 callMethod(UInt64 object, UInt64 argument)
+   {
+      (reinterpret_cast<T*>(object)->*Method)(argument);
+      return -1;
+   }
 };
 
 #endif /* __HOOKS_MANAGER_H */

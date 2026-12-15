@@ -21,8 +21,8 @@
 #     make QEMU=ON ARM=ON DYNAMORIO=ON RISCV_IME=ON TORCH=ON MPI=ON MCPAT=OFF
 #                          the feature switches (defaults below); RISCV is on
 #     make regress_<suite> one suite: scripting riscv_isa configs qemu pacsim
-#                          apps virtuoso magic; validate_pacsim, doc-verify,
-#                          doxygen, riscv-ime-check are the other targets
+#                          apps virtuoso magic crash_consistency watchdog epoch stats_init;
+#                          validate_pacsim, doc-verify, doxygen, riscv-ime-check are the other targets
 #
 # Anything more than that is better said directly:
 #
@@ -92,7 +92,7 @@ _cmake_flags += $(CMAKE_ARGS)
 _generator = $(if $(wildcard $(BUILD_DIR)/CMakeCache.txt),,\
              $(if $(shell command -v ninja 2>/dev/null),-G Ninja,))
 
-.PHONY: all deps configure build clean distclean dist regress regress_scripting regress_riscv_isa regress_configs regress_qemu regress_pacsim regress_magic validate_pacsim regress_apps regress_virtuoso riscv-ime-check doc-verify doxygen help
+.PHONY: all deps configure build clean distclean dist regress regress_scripting regress_riscv_isa regress_configs regress_qemu regress_pacsim regress_magic validate_pacsim regress_apps regress_virtuoso regress_crash_consistency regress_watchdog regress_epoch regress_stats_init riscv-ime-check doc-verify doxygen help
 
 all: build
 
@@ -147,7 +147,7 @@ distclean:
 # the moment you most want the rest of the picture and the moment the report
 # would not have printed.  SNIPER_REGRESS_LOG is where the suites append their
 # per-check timings; see testing/common/runlog.py.
-REGRESS_SUITES = scripting riscv_isa configs qemu pacsim apps virtuoso magic
+REGRESS_SUITES = scripting riscv_isa configs qemu pacsim apps virtuoso magic crash_consistency watchdog epoch stats_init
 
 # FAILFAST=ON stops at the first failing check, keeps the work directory it ran
 # in, and skips the remaining suites.  For debugging one failure, not for a
@@ -228,6 +228,18 @@ validate_pacsim:
 
 regress_magic:
 	@$(SIM_ROOT)/testing/test_magic.py $(_failfast)
+
+regress_crash_consistency:
+	@$(SIM_ROOT)/testing/test_crash_consistency.py $(_failfast)
+
+regress_watchdog:
+	@$(SIM_ROOT)/testing/test_watchdog.py $(_failfast)
+
+regress_epoch:
+	@$(SIM_ROOT)/testing/test_epoch.py $(_failfast)
+
+regress_stats_init:
+	@$(SIM_ROOT)/testing/test_stats_init.py $(_failfast)
 
 # The header comment is the help text: print it up to the first line that is not
 # a comment, so the two cannot drift apart.

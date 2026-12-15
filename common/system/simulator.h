@@ -4,8 +4,11 @@
 #include "config.h"
 #include "log.h"
 #include "inst_mode.h"
+#include "mechanism_type.h"
 
 #include <decoder.h>
+
+#include <memory>
 
 class _Thread;
 class SyscallServer;
@@ -30,6 +33,8 @@ class TagsManager;
 class RoutineTracer;
 class MemoryTracker;
 class MimicOS;
+class Watchdog;
+class EpochManager;
 namespace config { class Config; }
 
 class Simulator
@@ -75,6 +80,10 @@ public:
    MimicOS *getMimicOS() { return m_mimicos; }
    MimicOS *getMimicOS_VM() { return m_mimicos_vm; }
 
+   [[nodiscard]] crash_consistency::MechanismType getMechanismType() const { return m_mechanism_type; }
+   // Null if no crash-consistency mechanism is selected
+   [[nodiscard]] EpochManager *getEpochManager() const { return m_epoch_manager.get(); }
+
    bool isVirtualizedSystem() { return virtualized_system; }
 
    bool isRunning() { return m_running; }
@@ -113,6 +122,9 @@ private:
    MemoryTracker *m_memory_tracker;
    MimicOS *m_mimicos;
    MimicOS *m_mimicos_vm;
+   crash_consistency::MechanismType m_mechanism_type;
+   std::unique_ptr<Watchdog> m_watchdog;
+   std::unique_ptr<EpochManager> m_epoch_manager;
 
    bool virtualized_system;
    bool m_running;

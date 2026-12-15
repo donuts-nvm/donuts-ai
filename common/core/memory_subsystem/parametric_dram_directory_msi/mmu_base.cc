@@ -101,22 +101,6 @@ namespace ParametricDramDirectoryMSI
 		tlb_hits_since_last_ptw = 0;
         // <--- END CHANGED
 
-        stats.memory_accesses = 0;
-        stats.memory_accesses_before_filtering = 0;
-
-        walker_stats.DRAM_accesses = 0;
-        walker_stats.DRAM_accesses_local = 0;
-        walker_stats.DRAM_accesses_remote = 0;
-        for (UInt32 i = 0; i < MMU_MAX_NUMA_NODES; i++)
-            walker_stats.DRAM_accesses_per_numa_node[i] = 0;
-        walker_stats.L1D_accesses = 0;
-        walker_stats.L2_accesses = 0;
-        walker_stats.NUCA_accesses = 0;
-        walker_stats.DRAM_accesses_prefetch = 0;
-        walker_stats.L1D_accesses_prefetch = 0;
-        walker_stats.L2_accesses_prefetch = 0;
-        walker_stats.NUCA_accesses_prefetch = 0;
-
         // Read NUMA configuration
         m_numa_enabled = false;
         m_num_numa_nodes = 1;

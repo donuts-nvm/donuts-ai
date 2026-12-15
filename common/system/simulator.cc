@@ -28,6 +28,8 @@
 #include "memory_tracker.h"
 #include "circular_log.h"
 #include "mimicos.h"
+#include "watchdog.h"
+#include "epoch_manager.h"
 
 #include <sstream>
 
@@ -188,6 +190,7 @@ Simulator::Simulator()
    , m_memory_tracker(NULL)
    , m_mimicos(NULL)
    , m_mimicos_vm(NULL)
+   , m_mechanism_type(crash_consistency::MechanismType::NONE)
    , virtualized_system(false)
    , m_running(false)
    , m_inst_mode_output(true)
@@ -198,6 +201,9 @@ void Simulator::start()
 {
    LOG_PRINT("In Simulator ctor.");
    
+   // Before any component is built: an invalid value must not start a simulation
+   m_mechanism_type = crash_consistency::loadMechanismType(*m_config_file);
+
    // create a new Decoder object for this Simulator
    createDecoder();
    
@@ -228,12 +234,15 @@ void Simulator::start()
       m_mimicos_vm = new MimicOS(true); // Guest OS
    }
 
+   // Before CoreManager: the memory subsystem it builds may use the epoch controllers
+   m_epoch_manager = EpochManager::create();
    m_core_manager = new CoreManager();
    m_sim_thread_manager = new SimThreadManager();
    m_sampling_manager = new SamplingManager();
    m_fastforward_performance_manager = FastForwardPerformanceManager::create();
    m_rtn_tracer = RoutineTracer::create();
    m_thread_manager = new ThreadManager();
+   m_watchdog = Watchdog::create();
 
    // Initialize per-core stats in MimicOS (for adaptive policies)
    assert(m_mimicos != NULL && "MimicOS (host) must be constructed before per-core init");
@@ -334,6 +343,7 @@ Simulator::~Simulator()
    }
    // Don't remove the trace manager as threads could still be alive even if they are done
    //delete m_trace_manager;             m_trace_manager = NULL;
+   m_watchdog.reset();
    delete m_sampling_manager;          m_sampling_manager = NULL;
    if (m_faultinjection_manager)
    {
@@ -344,6 +354,7 @@ Simulator::~Simulator()
    //delete m_thread_manager;            m_thread_manager = NULL;
    delete m_thread_stats_manager;      m_thread_stats_manager = NULL;
    delete m_core_manager;              m_core_manager = NULL;
+   m_epoch_manager.reset();
    if (m_mimicos_vm) {
       delete m_mimicos_vm;             m_mimicos_vm = NULL;
    }

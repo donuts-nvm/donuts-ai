@@ -25,7 +25,7 @@ portada, testada e validada, e não de código já presente aqui (Seção 10, Et
    (nomes, estrutura de classes, testes) são suas; decisões sobre o comportamento do hardware proposto são do autor.
 3. **Nome de classe não prova funcionamento.** Antes de reaproveitar algo do código existente, verifique quem o chama.
    Em `a749219`, várias classes existem e não são usadas (Seção 8).
-4. **O *baseline* não muda.** Com `general/project_type` diferente de `donuts`, o simulador deve se comportar exatamente
+4. **O *baseline* não muda.** Com `crash_consistency/mechanism` diferente de `donuts`, o simulador deve se comportar exatamente
    como o Sniper original. Todo desvio passa por uma fábrica ou por uma verificação de projeto.
 5. **Separe três coisas:** o hardware proposto, o modelo dele no simulador e a instrumentação (estatísticas,
    *snapshots*, verificadores). A instrumentação não pode alterar a temporização.
@@ -139,12 +139,14 @@ eles nomes próprios (por exemplo, prefixo `donuts_`) e confira com
 
 ```
 common/crash_consistency/
-  project.{h,cc}               # seleção do mecanismo (existe)
+  mechanism_type.{h,cc}        # seleção do mecanismo (existe no 9.0)
   checkpoint_reason.h          # motivos de commit (existe; ampliar)
-  epoch_manager.{h,cc}         # camada 0 (existe)
-  epoch_cntlr.{h,cc}           # camada 0 (existe; completar)
+  epoch_manager.{h,cc}         # camada 0 (existe no 9.0)
+  epoch_cntlr.{h,cc}           # camada 0 (existe no 9.0)
+  versioned_domain.{h,cc}      # camada 0 (existe no 9.0)
+  checkpoint_reason.h          # camada 0 (existe no 9.0)
   epoch_info.{h,cc}            # camada 0 (existe)
-  watchdog.{h,cc}              # camada 0 (existe)
+  watchdog.{h,cc}              # camada 0 (existe no 9.0)
   snapshot/                    # instrumentação (existe)
   donuts/
     donuts_factory.{h,cc}      # NOVO: monta e injeta os componentes
@@ -174,9 +176,12 @@ common/crash_consistency/
 
 ## 3. Camada 0: infraestrutura de épocas
 
-### 3.1 `ProjectSelector`
+### 3.1 Seleção do mecanismo
 
-- **Existe:** `Project` lê `general/project_type` (`baseline`, `donuts`). As fábricas `CacheCntlr::create`,
+- **No 9.0:** `loadMechanismType` (`mechanism_type.{h,cc}`) lê `crash_consistency/mechanism` (`none`, `donuts`) e
+  `Simulator::getMechanismType()` devolve o valor. `donuts` aborta até existirem os componentes; a chave antiga
+  `general/project_type` também aborta, indicando a nova.
+- **Em `a749219`:** `Project` lê `general/project_type` (`baseline`, `donuts`). As fábricas `CacheCntlr::create`,
   `DramCntlr::create` e `Cache::create` escolhem a classe pelo projeto.
 - **Fazer:** concentrar toda a montagem do DONUTS em `DonutsFactory`, chamada pelas fábricas existentes. Acrescentar a
   opção de persistência síncrona (`donuts/persistence = sync | async`), usada na avaliação para comparar com a versão
@@ -185,46 +190,69 @@ common/crash_consistency/
 ### 3.2 `EpochManager` e `EpochCntlr`
 
 **Função:** manter o *SystemEID* e o *PersistedEID*, iniciar e encerrar épocas e registrar o motivo e o PC de cada
-*commit* (`subsec:DonutsCommit`).
+*commit* (`subsec:DonutsCommit`). O levantamento dos esquemas de épocas que orientou o módulo está em `EPOCAS.md`.
 
-**Existe:** `EpochManager` cria um `EpochCntlr` por domínio de núcleos. O DONUTS usa um único domínio.
-`EpochCntlr::commit(reason)` captura um *snapshot*, emite `HOOK_EPOCH_END`, reinicia o *watchdog* e incrementa o EID.
-
-**Contrato alvo:**
+**No 9.0:** `EpochManager` divide os núcleos em domínios, como configurado em `[epoch]`, e cria um `EpochCntlr` para cada
+um. O DONUTS usa o padrão, um único domínio. `VersionedDomain` guarda o estado das épocas e não depende do simulador.
+`Sim()->getEpochManager()` é nulo com `crash_consistency/mechanism = none`.
 
 ```cpp
-struct CommitRequest {
-    CheckpointReason reason;   // CACHE_SET_THRESHOLD, CACHE_THRESHOLD, PERIODIC_TIME, PERIODIC_INSTRUCTIONS, IO_BARRIER, LOG_SPACE
-    core_id_t trigger_core;    // núcleo que provocou o commit; INVALID_CORE_ID para o watchdog
-    IntPtr trigger_pc;         // PC da instrução que provocou o commit (Seção 3.4)
-    UInt32 set_index;          // conjunto que atingiu o limiar, se houver
-};
-
-class IEpochControl {
-public:
-    virtual UInt64 currentEID() const = 0;          // SystemEID
-    virtual UInt64 persistedEID() const = 0;        // PersistedEID
-    virtual void requestCommit(const CommitRequest&) = 0;
-    virtual void notifyPersisted(UInt64 eid) = 0;   // chamado pelo PersistenceTracker
-};
+auto& epochs = Sim()->getEpochManager()->getEpochCntlr(core_id);
+epochs.commit({ CheckpointReason::CACHE_THRESHOLD, core_id, pc });  // encerra a época e inicia a próxima
+epochs.notifyPersisted(eid);      // os dados das épocas até eid estão na NVM
+epochs.observe(remote_eid);       // relógio de Lamport entre domínios (NVOverlay)
+epochs.depend(source, eid);       // a época atual só persiste depois da época eid de source (HOPS, LB++, ASAP)
 ```
 
-**Fazer:**
+| Evento | Quando |
+|---|---|
+| `HOOK_EPOCH_START` | a época passou a ser a atual |
+| `HOOK_EPOCH_TIMEOUT` | a época atual atingiu o limite de tempo ou de instruções, ou um múltiplo dele; não faz *commit* sozinho |
+| `HOOK_EPOCH_END` | a época vai terminar, mas ainda é a atual |
+| `HOOK_EPOCH_COMMITTED` | a época terminou; seus dados podem não estar na NVM |
+| `HOOK_EPOCH_PERSISTED` | a época e todas as anteriores estão na NVM |
 
-- Acrescentar `persistedEID` e emitir `HOOK_EPOCH_PERSISTED`. O *hook* está declarado em `a749219`, mas nunca é emitido.
-- Registrar em `EpochInfo` a estratégia de *logging* realmente usada na época. Hoje o código grava `LOGGING_DISABLED`
-  fixo (`FIXME` em `epoch_cntlr.cc`).
-- Garantir reentrância. Um *commit* pode ser pedido durante outro, por exemplo pelo *watchdog* enquanto a LLC confirma;
-  o segundo pedido deve ser ignorado ou enfileirado, e nunca aninhado.
-- Retirar os `printf` de depuração (use `MYLOG` ou uma opção de *debug*).
+O argumento é um `HooksManager::Epoch*` (domínio, EID, pedido de *commit*, tempo). Em Python: `hook_epoch_start(domain,
+eid, reason, time)` etc.
+
+**Regras:**
+
+- O *commit* não é aninhado. Pedido durante outro devolve `false` e não tem efeito; `commit(pedido, eid)` também, se `eid`
+  já não for a época atual, o que evita que dois núcleos que notam o mesmo limiar encerrem duas épocas.
+- Um `observe` recebido durante um *commit* não se perde: vale ao fim dele.
+- Qualquer thread pode chamar o controlador, que não usa trava do simulador nem segura a sua ao chamar os *hooks*. Os
+  *hooks* de um *commit* rodam na thread que o pediu, portanto podem rodar sem a trava do `ThreadManager`.
+- Só uma época confirmada pode persistir, em ordem e depois das que ela exige; a violação encerra a simulação.
+- Para cada época, a ordem é sempre início, prazos, fim, *commit* e persistência, mesmo com várias threads. Por isso, um
+  `notifyPersisted` feito antes do fim do `HOOK_EPOCH_COMMITTED`, ou dentro dele, só vale logo depois.
+- O instante registrado é o tempo global do Sniper, isto é, o da última barreira. O *commit* de uma época e o início da
+  seguinte têm o mesmo instante.
+
+**Estatísticas** (`epoch`, índice = domínio): `current_eid`, `persisted_eid`, `max_pending`, `commits-<motivo>`.
+
+**Testes:** `testing/test_epoch.py`.
+
+**Em `a749219`**, defeitos que o porte corrige: o *timeout* era anunciado sem dizer de qual domínio, e todos reagiriam;
+`create()` nunca ativava vários domínios; a inicialização em `HOOK_APPLICATION_START` avançaria a época de novo a cada
+aplicação; `HOOK_EPOCH_PERSISTED` nunca era emitido; cada *commit* acumulava *snapshots* sem limite e imprimia na tela.
+
+**Falta:** o `EpochInfo` com *snapshot* e estratégia de *logging* (Seção 3.5 e Seção 6), que pode ser feito em um *hook* de
+`HOOK_EPOCH_END`. `set_index` não entrou em `CommitRequest`, porque é próprio da cache, e a camada 0 não a conhece.
 
 ### 3.3 `Watchdog`
 
 **Função:** a condição C de *commit* (`subsec:DonutsCondicoes`), com duração máxima da época em tempo e, opcionalmente,
 em instruções.
 
-**Existe e funciona:** verificação pelos *hooks* periódicos do Sniper, com várias instâncias e *callback*. A contagem é
-reiniciada a cada *commit* (`refresh`).
+**No 9.0:** `watchdog.{h,cc}`. `Watchdog(callback, tempo, instruções, núcleos)` chama o *callback* a cada intervalo de
+tempo e/ou de instruções executadas pelos núcleos indicados (todos, se a lista for vazia). `restart()` reinicia as duas
+contagens e pode ser chamado por qualquer thread (o `EpochCntlr` o chama a cada *commit*); sem ele, os prazos são
+múltiplos absolutos do intervalo. A seção `[watchdog]` (`interval_time`, `interval_instructions`; 0 desativa) cria uma instância que emite `HOOK_WATCHDOG_TIME` e
+`HOOK_WATCHDOG_INS`. Testes: `testing/test_watchdog.py`.
+
+**Em `a749219`**, quatro defeitos que o porte corrige: a soma de instruções era feita em `int` e estourava em 2³¹; sem
+`refresh`, o evento se repetia em toda verificação após o primeiro prazo; a contagem global de instruções era comparada
+com a contagem só dos núcleos do domínio; o prazo seguinte partia do instante da detecção, o que acumulava atraso.
 
 **Limitação conhecida:** a verificação ocorre nas barreiras de sincronização do Sniper, e a época pode ultrapassar
 ligeiramente o limite. Não corrija sem pedido do autor; apenas documente.
@@ -694,15 +722,15 @@ Registre-as com `registerStatsMetric`. Os nomes são sugestão; mantenha-os est�
 Chaves já existentes (`config/donuts.cfg` e `base.cfg` em `a749219`), mantidas:
 
 ```ini
-[general]
-project_type = donuts                 # baseline | donuts
+[crash_consistency]
+mechanism = donuts                    # none | donuts (antes: general/project_type)
 
 [epoch]
 max_interval_time = ...               # ns; 0 desativa
 max_interval_instructions = ...       # 0 desativa
 
 [perf_model/l3_cache]                 # a LLC
-replacement_policy = lru              # LRU-R quando project_type = donuts
+replacement_policy = lru              # LRU-R quando mechanism = donuts
 cache_set_threshold = 1.0             # condição A
 cache_threshold = 0.75                # condição B
 persistence_policy = sequential       # sequential | fullest_first
@@ -807,7 +835,7 @@ aprovação.
 
 | Etapa | Entrega                                                                                                      | Aceitação                                                                                                                 |
 |-------|--------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------|
-| 0     | Porte da infraestrutura de `a749219` para o 9.0: seleção do projeto e fábricas, `EpochManager`/`EpochCntlr`, *Watchdog*, *hooks* de época, LLC e controlador DONUTS, LRU-R, *Snapshot*, `donuts.cfg`; *hooks* adaptados à API de ponteiro de função (`hooks_manager.h:67,107`), `is_metadata` nas chamadas à memória (`dram_cntlr_interface.h:41-42`), headers com nomes únicos (2.3) | *baseline* idêntico; nenhum header duplicado; com `project_type = donuts`, um microprograma com padrão de acesso conhecido produz o número de *commits* calculado à mão, por motivo |
+| 0     | Porte da infraestrutura de `a749219` para o 9.0: seleção do projeto e fábricas, `EpochManager`/`EpochCntlr`, *Watchdog*, *hooks* de época, LLC e controlador DONUTS, LRU-R, *Snapshot*, `donuts.cfg`; *hooks* adaptados à API de ponteiro de função (`hooks_manager.h:67,107`), `is_metadata` nas chamadas à memória (`dram_cntlr_interface.h:41-42`), headers com nomes únicos (2.3) | *baseline* idêntico; nenhum header duplicado; com `mechanism = donuts`, um microprograma com padrão de acesso conhecido produz o número de *commits* calculado à mão, por motivo |
 | 1     | Correções e limpeza: D1 e D2 da LRU-R (testes primeiro), contadores incrementais de sujos (4.3), trava global de *commit* (4.4, R5), retirar `printf`, emitir `HOOK_EPOCH_PERSISTED` no modo síncrono, `EpochInfo` com a estratégia real | testes de D1 e D2 falham antes e passam depois; nenhuma remoção de bloco sujo fora do *commit* (asserção); contador = contagem completa (asserção de teste); dois núcleos disparando *commits* juntos não travam; *baseline* idêntico |
 | 2     | Modelo de NVM como extensão do `ddr` do 9.0 (3.6, R4)                                                        | testes unitários de latência por sequência de comandos; `ddr` e demais modelos com estatísticas idênticas às de antes      |
 | 3     | `EpochWriteBuffer` e `PersistenceTracker`; modo assíncrono (R1)                                              | testes das quatro regras de 4.6; épocas persistidas em ordem de EID; *PersistedEID* ≤ *SystemEID* − 1. Um limite para *SystemEID* − *PersistedEID* não está na tese: só com a decisão Q1 |

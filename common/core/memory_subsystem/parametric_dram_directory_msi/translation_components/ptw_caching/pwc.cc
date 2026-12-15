@@ -17,13 +17,12 @@ namespace ParametricDramDirectoryMSI
 	PWC::PWC(String name, String cfgname, core_id_t core_id, UInt32 *associativities, UInt32 *entries, int _num_caches, ComponentLatency _access_latency, ComponentLatency _miss_latency, bool _perfect)
 		: m_core_id(core_id), access_latency(_access_latency), miss_latency(_miss_latency) // Assuming 8B granularity
 		  ,
+		  m_access(_num_caches), m_miss(_num_caches),
 		  num_caches(_num_caches),
 		  perfect(_perfect)
 	{
 		int page_sizes[1] = {0};
 		m_cache = (Cache **)malloc(sizeof(Cache *) * num_caches);
-		m_access = (UInt64 *)malloc(sizeof(UInt64) * num_caches);
-		m_miss = (UInt64 *)malloc(sizeof(UInt64) * num_caches);
 		for (int i = 0; i < num_caches; i++)
 		{
 

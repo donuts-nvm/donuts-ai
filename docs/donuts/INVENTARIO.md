@@ -7,7 +7,7 @@ encontrar algo novo, atualize este arquivo no mesmo commit.
 ## Base deste repositório
 
 - `HEAD 7500506e` = `snipersim/snipersim` main (Sniper 9.0), sem nenhuma alteração do DONUTS.
-- Build CMake (`CMakeLists.txt`): C++20; todo `.cc` em `common/` entra pelo glob
+- Build CMake (`CMakeLists.txt`): C++23; todo `.cc` em `common/` entra pelo glob
   `CONFIGURE_DEPENDS`; **todo diretório sob `common/` é caminho de include e os headers são
   incluídos pelo nome** (`CMakeLists.txt:88-99`). Dois headers com o mesmo nome em pastas
   diferentes tornam o `#include` ambíguo. O DONUTS 8.1 tem `cache_cntlr.h`, `cache_set.h`,

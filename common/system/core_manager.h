@@ -10,6 +10,7 @@
 #include <iostream>
 #include <fstream>
 #include <map>
+#include <span>
 #include <vector>
 
 class Core;
@@ -46,6 +47,9 @@ class CoreManager
       }
 
       Core *getCoreFromID(core_id_t core_id);
+
+      // Instructions executed by the given cores, or by all cores if core_ids is empty
+      [[nodiscard]] UInt64 getInstructionCount(std::span<const core_id_t> core_ids = {}) const;
 
       bool amiUserThread();
       bool amiCoreThread();

@@ -76,7 +76,7 @@ namespace ParametricDramDirectoryMSI
 		IntPtr fpa_address;
 		IntPtr tar_address;
 		int set_index;
-		static const int MAX_CANDIDATES = 4;
+		static constexpr int MAX_CANDIDATES = 4;
 		int num_candidates;
 		int candidate_ways[MAX_CANDIDATES];
 		IntPtr candidate_pas[MAX_CANDIDATES];

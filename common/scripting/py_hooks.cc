@@ -7,6 +7,7 @@
 #include "sim_api.h"
 #include <ios>
 #include "trace_manager.h"
+#include "epoch_cntlr.h"
 
 static SInt64 hookCallbackResult(PyObject *pResult)
 {
@@ -164,6 +165,19 @@ static SInt64 hookCallbackMimicOSEvent(UInt64 pFunc, UInt64 _argument)
    return result;
 }
 
+static SInt64 hookCallbackEpoch(UInt64 pFunc, UInt64 _argument)
+{
+   HooksManager::Epoch *argument = (HooksManager::Epoch *)_argument;
+   SubsecondTime time(argument->time);
+   PyGILState_STATE state = PyGILState_Ensure();
+   PyObject *pResult = HooksPy::callPythonFunction((PyObject *)pFunc, Py_BuildValue("(IKzL)", argument->domain_id, argument->eid,
+      argument->request ? toString(argument->request->reason) : NULL, time.getFS()));
+   SInt64 result = hookCallbackResult(pResult);
+   PyGILState_Release(state);
+   check_and_abort();
+   return result;
+}
+
 static SInt64 hookCallbackSyscallEnter(UInt64 pFunc, UInt64 _argument)
 {
    SyscallMdl::HookSyscallEnter* argument = (SyscallMdl::HookSyscallEnter*)_argument;
@@ -213,6 +227,7 @@ registerHook(PyObject *self, PyObject *args)
    HookType::hook_type_t type = HookType::hook_type_t(hook);
    switch(type) {
       case HookType::HOOK_PERIODIC:
+      case HookType::HOOK_WATCHDOG_TIME:
          Sim()->getHooksManager()->registerHook(type, hookCallbackSubsecondTime, (UInt64)pFunc);
          break;
       case HookType::HOOK_SIM_START:
@@ -225,6 +240,7 @@ registerHook(PyObject *self, PyObject *args)
          Sim()->getHooksManager()->registerHook(type, hookCallbackNone, (UInt64)pFunc);
          break;
       case HookType::HOOK_PERIODIC_INS:
+      case HookType::HOOK_WATCHDOG_INS:
       case HookType::HOOK_CPUFREQ_CHANGE:
       case HookType::HOOK_INSTR_COUNT:
       case HookType::HOOK_INSTRUMENT_MODE:
@@ -263,6 +279,13 @@ registerHook(PyObject *self, PyObject *args)
          break;
       case HookType::HOOK_MIMICOS_EVENT:
          Sim()->getHooksManager()->registerHook(type, hookCallbackMimicOSEvent, (UInt64)pFunc);
+         break;
+      case HookType::HOOK_EPOCH_START:
+      case HookType::HOOK_EPOCH_END:
+      case HookType::HOOK_EPOCH_COMMITTED:
+      case HookType::HOOK_EPOCH_PERSISTED:
+      case HookType::HOOK_EPOCH_TIMEOUT:
+         Sim()->getHooksManager()->registerHook(type, hookCallbackEpoch, (UInt64)pFunc);
          break;
       case HookType::HOOK_TYPES_MAX:
          assert(0);

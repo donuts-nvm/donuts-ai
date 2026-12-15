@@ -79,6 +79,22 @@ Core *CoreManager::getCoreFromID(core_id_t id)
    return m_cores.at(id);
 }
 
+UInt64 CoreManager::getInstructionCount(std::span<const core_id_t> core_ids) const
+{
+   UInt64 count = 0;
+   if (core_ids.empty())
+   {
+      for (Core *core : m_cores)
+         count += core->getInstructionCount();
+   }
+   else
+   {
+      for (const core_id_t core_id : core_ids)
+         count += m_cores.at(core_id)->getInstructionCount();
+   }
+   return count;
+}
+
 core_id_t CoreManager::registerSimThread(ThreadType type)
 {
     if (getCurrentCore() != NULL)

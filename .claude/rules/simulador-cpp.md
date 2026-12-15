@@ -5,7 +5,7 @@ paths:
   - "config/**"
 ---
 
-# C++ do simulador (C++20 em `sniper_base`, C++17 nas ferramentas Pin; GCC 14; `-Wall -Wextra`; asserts ativos)
+# C++ do simulador (C++23 em `sniper_base`, C++17 nas ferramentas Pin; GCC 14; `-Wall -Wextra`; asserts ativos)
 
 ## APIs e semântica do Sniper (confira a assinatura no código antes de usar)
 - Tempo simulado: `SubsecondTime` (fs, `UInt64`, `common/misc/subsecond_time.h`); ciclos:

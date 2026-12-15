@@ -23,7 +23,7 @@ namespace ParametricDramDirectoryMSI
 
 		Cache **m_cache; //  Cache PMLE4
 
-		UInt64 *m_access, *m_miss;
+		std::vector<UInt64> m_access, m_miss; // by level; never resized, the statistics point into them
 		int num_caches;
 		bool perfect;
 

@@ -28,28 +28,42 @@ const char* HookType::hook_type_names[] = {
    "HOOK_APPLICATION_ROI_END",
    "HOOK_SIGUSR1",
    "HOOK_MIMICOS_EVENT",
+   "HOOK_WATCHDOG_TIME",
+   "HOOK_WATCHDOG_INS",
+   "HOOK_EPOCH_START",
+   "HOOK_EPOCH_END",
+   "HOOK_EPOCH_COMMITTED",
+   "HOOK_EPOCH_PERSISTED",
+   "HOOK_EPOCH_TIMEOUT",
 };
 static_assert(HookType::HOOK_TYPES_MAX == sizeof(HookType::hook_type_names) / sizeof(HookType::hook_type_names[0]),
               "Not enough values in HookType::hook_type_names");
 
-HooksManager::HooksManager()
-{
-}
-
 void HooksManager::registerHook(HookType::hook_type_t type, HookCallbackFunc func, UInt64 argument, HookCallbackOrder order)
 {
-   m_registry[type].push_back(HookCallback(func, argument, order));
+   m_registry[type][order].push_back({func, argument});
+}
+
+void HooksManager::unregisterHook(HookType::hook_type_t type, HookCallbackFunc func, UInt64 argument)
+{
+   // Clear rather than erase: callHooks() may be iterating over these callbacks
+   for (auto &callbacks : m_registry[type])
+      for (auto &callback : callbacks)
+         if (callback.func == func && callback.arg == argument)
+            callback.func = nullptr;
 }
 
 SInt64 HooksManager::callHooks(HookType::hook_type_t type, UInt64 arg, bool expect_return)
 {
-   for(unsigned int order = 0; order < NUM_HOOK_ORDER; ++order)
+   for (const auto &callbacks : m_registry[type])
    {
-      for(std::vector<HookCallback>::iterator it = m_registry[type].begin(); it != m_registry[type].end(); ++it)
+      // By index and by copy: a callback may register another one, which can move the vector
+      for (size_t i = 0; i < callbacks.size(); ++i)
       {
-         if (it->order == (HookCallbackOrder)order)
+         const HookCallback callback = callbacks[i];
+         if (callback.func)
          {
-            SInt64 result = it->func(it->arg, arg);
+            const SInt64 result = callback.func(callback.arg, arg);
             if (expect_return && result != -1)
                return result;
          }

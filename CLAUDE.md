@@ -57,7 +57,7 @@ Pergunta ou análise: responda direto, com as fontes. Mudança de código:
 - **Duas medidas de desempenho, nunca misturadas:** a do sistema simulado (CPI, latência, tempo simulado,
   determinístico no replay) e a do simulador (tempo de parede, memória do host, varia entre execuções).
   Uma mudança pode afetar as duas; relate cada uma separadamente.
-- **Versões não são intercambiáveis.** 7.4 e 8.1 (Makefile, APIs antigas) diferem do 9.0 (CMake, C++20).
+- **Versões não são intercambiáveis.** 7.4 e 8.1 (Makefile, APIs antigas) diferem do 9.0 (CMake, C++23).
   O estado de cada componente e os defeitos conhecidos estão em `docs/donuts/INVENTARIO.md`.
 - O replay de trace SIFT é determinístico: é a base da regressão exata.
 - Todo diretório de `common/` é caminho de include, então use nomes de header únicos. Um `.cc` novo
