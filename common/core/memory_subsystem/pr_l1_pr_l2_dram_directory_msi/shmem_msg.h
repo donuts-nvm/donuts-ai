@@ -52,7 +52,7 @@ namespace PrL1PrL2DramDirectoryMSI
          UInt32 m_data_length;
          ShmemPerf* m_perf;
          CacheBlockInfo::block_type_t m_block_type;
-         bool m_clean;   // FLUSH_REP: the data was never modified (a flushed E or S copy), so memory already holds it
+         bool m_clean;   // FLUSH_REP, WB_REP: memory already holds the data (it was never modified, or it was written through)
 
       public:
          ShmemMsg() = delete;

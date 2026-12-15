@@ -87,7 +87,7 @@ DramCache::getDataFromDram(IntPtr address, core_id_t requester, Byte* data_buf, 
 boost::tuple<SubsecondTime, HitWhere::where_t>
 DramCache::putDataToDram(IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now,bool is_matadata)
 {
-   std::pair<bool, SubsecondTime> res = doAccess(Cache::STORE, address, requester, data_buf, now, NULL);
+   std::pair<bool, SubsecondTime> res = doAccess(Cache::STORE, address, requester, data_buf, now, &m_dummy_shmem_perf);
 
    if (!res.first)
       ++m_write_misses;
@@ -224,7 +224,7 @@ DramCache::callPrefetcher(IntPtr train_address, bool cache_hit, bool prefetch_hi
             SubsecondTime dram_latency;
             HitWhere::where_t hit_where;
             Byte data_buf[m_cache_block_size];
-            boost::tie(dram_latency, hit_where) = m_dram_cntlr->getDataFromDram(prefetch_address, m_core_id, data_buf, t_issue, NULL,false);
+            boost::tie(dram_latency, hit_where) = m_dram_cntlr->getDataFromDram(prefetch_address, m_core_id, data_buf, t_issue, &m_dummy_shmem_perf, false);
             // Insert into data array
             insertLine(Cache::LOAD, prefetch_address, m_core_id, data_buf, t_issue + dram_latency);
             // Set prefetched bit

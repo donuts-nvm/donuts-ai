@@ -162,6 +162,7 @@ namespace ParametricDramDirectoryMSI
          CacheDirectoryWaiterMap m_directory_waiters;
          IntPtr m_evicting_address;
          Byte* m_evicting_buf;
+         bool m_evicting_buf_written;
          
          std::vector<ATD*> m_atds;
 
@@ -238,6 +239,7 @@ namespace ParametricDramDirectoryMSI
             , m_next_level_read_bandwidth(name + ".next_read", core_id)
             , m_evicting_address(0)
             , m_evicting_buf(NULL)
+            , m_evicting_buf_written(false)
             , m_atds()
             , m_prefetch_list()
             , m_prefetch_next(SubsecondTime::Zero())
@@ -454,6 +456,8 @@ namespace ParametricDramDirectoryMSI
          SharedCacheBlockInfo* insertCacheBlock(IntPtr address, CacheState::cstate_t cstate, Byte* data_buf, core_id_t requester, ShmemPerfModel::Thread_t thread_num, CacheBlockInfo::block_type_t btype = CacheBlockInfo::block_type_t::DATA);
          std::pair<SubsecondTime, bool> updateCacheBlock(IntPtr address, CacheState::cstate_t cstate, Transition::reason_t reason, Byte* out_buf, ShmemPerfModel::Thread_t thread_num);
          void writeCacheBlock(IntPtr address, UInt32 offset, Byte* data_buf, UInt32 data_length, ShmemPerfModel::Thread_t thread_num);
+         void writeThrough(IntPtr address, UInt32 offset, Byte* data_buf, UInt32 data_length, ShmemPerfModel::Thread_t thread_num);
+         void writebackToDram(IntPtr address, Byte* data_buf, CacheBlockInfo::block_type_t block_type);
 
          // Handle Request from previous level cache
          HitWhere::where_t processShmemReqFromPrevCache(IntPtr eip, CacheCntlr* requester, Core::mem_op_t mem_op_type, IntPtr address, UInt32 offset, UInt32 data_length, bool modeled, bool count,CacheBlockInfo::block_type_t block_type,  Prefetch::prefetch_type_t isPrefetch, SubsecondTime t_issue, bool have_write_lock, Core::mem_origin_t mem_origin);

@@ -237,7 +237,10 @@ thread_id_t TraceManager::newThread(app_id_t app_id, bool first, bool init_fifo,
    m_num_threads_running++;
    Thread *thread = Sim()->getThreadManager()->createThread(app_id, creator_thread_id);
    TraceThread *tthread = new TraceThread(thread, time, tracefile, responsefile, app_id, init_fifo /*cleaup*/);
-   m_threads.push_back(tthread);
+   {
+      std::unique_lock<std::shared_mutex> tl(m_threads_lock);
+      m_threads.push_back(tthread);
+   }
    {
       std::lock_guard<std::mutex> wl(m_watch_lock);
       m_watch_threads.push_back(tthread);
@@ -467,20 +470,20 @@ void TraceManager::endApplication(TraceThread *thread, SubsecondTime time)
       answers such a call before it gets here). */
    if (thread->isStopRequested())
       return;
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i)
    {
      // Abort all threads in this application, except ourselves (we should end normally soon)
-     if ((*it)->getThread()->getAppId() == thread->getThread()->getAppId() && *it != thread)
+     if (tthread->getThread()->getAppId() == thread->getThread()->getAppId() && tthread != thread)
      {
        /* Marked aborted before it is asked to stop, so that the thread, seeing
           the stop, knows it was aborted (TraceThread closes its channel
           rather than stopping the front end) */
        {
          ScopedLock sl(Sim()->getThreadManager()->getLock());
-         (*it)->getThread()->abort();
+         tthread->getThread()->abort();
        }
        // Ask thread to stop
-       (*it)->stop();
+       tthread->stop();
        /* A sibling parked in an emulated futex or sleep has its recorder
           thread blocked inside the analysis routine that sent the request,
           waiting for our answer.  The exiting process cannot finish while a
@@ -492,21 +495,21 @@ void TraceManager::endApplication(TraceThread *thread, SubsecondTime time)
           forever (test/mpi-omp). */
        {
          ScopedLock sl(Sim()->getThreadManager()->getLock());
-         (*it)->getThread()->abort();
-         Sim()->getSyscallServer()->abortWaits((*it)->getThread()->getId(), time);
+         tthread->getThread()->abort();
+         Sim()->getSyscallServer()->abortWaits(tthread->getThread()->getId(), time);
          /* A sibling parked in the barrier would wait there for the thread
             that runs this exit_group, which waits for its stream to end,
             which needs the sibling gone (BarrierSyncServer::abortThread). */
          if (Sim()->getClockSkewMinimizationServer())
-            Sim()->getClockSkewMinimizationServer()->abortThread((*it)->getThread()->getId());
+            Sim()->getClockSkewMinimizationServer()->abortThread(tthread->getThread()->getId());
          /* Woken from a futex or sleep, or past it, a sibling may be waiting
             for a core instead (Thread::reschedule); the abort ends that wait
             too, once it is woken to see it. */
-         if (Sim()->getThreadManager()->getThreadState((*it)->getThread()->getId()) == Core::STALLED)
-            Sim()->getThreadManager()->resumeThread((*it)->getThread()->getId(), INVALID_THREAD_ID, time, NULL);
+         if (Sim()->getThreadManager()->getThreadState(tthread->getThread()->getId()) == Core::STALLED)
+            Sim()->getThreadManager()->resumeThread(tthread->getThread()->getId(), INVALID_THREAD_ID, time, NULL);
        }
        // Threads are often blocked on a futex in this case, so call signalDone in their place
-       signalDone(*it, time, true /* aborted */);
+       signalDone(tthread, time, true /* aborted */);
      }
    }
 }
@@ -521,7 +524,10 @@ void TraceManager::cleanup()
    }
    for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
      delete *it;
-   m_threads.clear();
+   {
+      std::unique_lock<std::shared_mutex> tl(m_threads_lock);
+      m_threads.clear();
+   }
 
    m_num_threads_running = 0;
    m_app_info.clear();
@@ -555,8 +561,11 @@ void TraceManager::start()
       m_watch_closed = false;      // a later run (traceinput/num_runs) watches its new threads
    }
    m_monitor->spawn();
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
-     (*it)->spawn();
+   /* Only the threads that exist now.  Once spawned, they can create others
+      (newThread() spawns those itself), which moves m_threads in memory. */
+   const size_t num_initial_threads = m_threads.size();
+   for (size_t i = 0; i < num_initial_threads; ++i)
+     getTraceThreadAt(i)->spawn();
 }
 
 void TraceManager::stop()
@@ -576,8 +585,8 @@ void TraceManager::stop()
    SimRoiEnd();
 
    // Signal threads to stop.
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
-     (*it)->stop();
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i)
+     tthread->stop();
 
    /* Tell every registered reader's front end to shut down.  A recorder can
       otherwise sit blocked waiting for a magic-instruction response that will
@@ -597,9 +606,9 @@ void TraceManager::stop()
       in twenty: a worker's recorder thread, still in Pin's thread-exit
       callback when the main thread's stream ended at the end of the ROI,
       read the Shutdown and exited the program before it printed them. */
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
-     if ((*it)->getThread()->isAborted())
-       (*it)->suppressShutdown();
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i)
+     if (tthread->getThread()->isAborted())
+       tthread->suppressShutdown();
    m_app_reader_pool.stopAll();
 
    // Give threads some time to end.
@@ -607,8 +616,8 @@ void TraceManager::stop()
    
    // Clean up ChampSim instruction caches on all trace threads to avoid memory leaks
    // (TraceThread destructors are never called because TraceManager is never deleted)
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
-     (*it)->cleanupChampSimCache();
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i)
+     tthread->cleanupChampSimCache();
    
    // Some threads may be blocked (SIFT reader, syscall, etc.). Don't wait for them or we'll deadlock.
    m_done.signal();
@@ -675,12 +684,12 @@ UInt64 TraceManager::getProgressExpect()
 UInt64 TraceManager::getProgressValue()
 {
    UInt64 value = 0;
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i)
    {
-     uint64_t expect = (*it)->getProgressExpect();
+     uint64_t expect = tthread->getProgressExpect();
      if (expect)
      {
-       UInt64 this_value = 1000000 * (*it)->getProgressValue() / expect;
+       UInt64 this_value = 1000000 * tthread->getProgressValue() / expect;
 
        if (m_stop_with_first_app)
          // Stop with first app
@@ -696,10 +705,8 @@ UInt64 TraceManager::getProgressValue()
 // This should only be called when already holding the thread lock to prevent migrations while we scan for a core id match
 void TraceManager::accessMemory(int core_id, Core::lock_signal_t lock_signal, Core::mem_op_t mem_op_type, IntPtr d_addr, char *data_buffer, UInt32 data_size)
 {
-   for (std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it)
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i)
    {
-     TraceThread *tthread = *it;
-     assert(tthread != NULL);
      if (tthread->getThread() && tthread->getThread()->getCore() && core_id == tthread->getThread()->getCore()->getId())
      {
        if (tthread->m_stopped)
@@ -881,14 +888,21 @@ void TraceManager::Monitor::spawn()
 
 void TraceManager::endFrontEnd()
 {
-   for(std::vector<TraceThread *>::iterator it = m_threads.begin(); it != m_threads.end(); ++it){
-      if(!(*it)->m_stopped)
-         (*it)->frontEndStop();
+   for (size_t i = 0; TraceThread *tthread = getTraceThreadAt(i); ++i){
+      if(!tthread->m_stopped)
+         tthread->frontEndStop();
    }
+}
+
+TraceThread* TraceManager::getTraceThreadAt(size_t index)
+{
+   std::shared_lock<std::shared_mutex> tl(m_threads_lock);
+   return index < m_threads.size() ? m_threads[index] : nullptr;
 }
 
 TraceThread* TraceManager::getTraceThread(app_id_t app_id, thread_id_t th)
 {
+   std::shared_lock<std::shared_mutex> tl(m_threads_lock);
    for (int i = 0; i < (int)m_threads.size(); ++i)
    {
       TraceThread* thread = m_threads[i];

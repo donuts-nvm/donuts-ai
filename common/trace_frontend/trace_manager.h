@@ -9,6 +9,7 @@
 #include <vector>
 #include <unordered_map>
 #include <mutex>
+#include <shared_mutex>
 #include <cstdint>
 #include <atomic>
 
@@ -176,6 +177,13 @@ class TraceManager
 
       Monitor *m_monitor;
       std::vector<TraceThread *> m_threads;
+      /* Guards m_threads, which grows (and moves in memory) while running threads
+         look themselves up.  Not m_lock, which newThread() holds while it creates
+         a thread.  A leaf lock: take no other lock while holding it. */
+      std::shared_mutex m_threads_lock;
+      /* NULL past the end.  Iterating by index, with the lock released between
+         elements, also visits the threads created meanwhile. */
+      TraceThread *getTraceThreadAt(size_t index);
       /* The same threads, for the hang report: its own lock, held only to
          append or copy, so that a report can be made while m_lock is held
          by whatever has hung. */

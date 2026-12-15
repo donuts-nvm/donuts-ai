@@ -5,6 +5,7 @@
 #include "subsecond_time.h"
 #include "cache.h"
 #include "contention_model.h"
+#include "shmem_perf.h"
 
 class QueueModel;
 class Prefetcher;
@@ -37,6 +38,8 @@ class DramCache : public DramCntlrInterface
       UInt64 m_read_misses, m_write_misses;
       UInt64 m_hits_prefetch, m_prefetches;
       SubsecondTime m_prefetch_mshr_delay;
+
+      ShmemPerf m_dummy_shmem_perf; // for accesses that no requester waits for: writes and prefetches
 
       std::pair<bool, SubsecondTime> doAccess(Cache::access_t access, IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now, ShmemPerf *perf);
       void insertLine(Cache::access_t access, IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now);

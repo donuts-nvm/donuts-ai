@@ -170,6 +170,12 @@ DramDirectoryCntlr::handleMsgFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
          processWbRepFromL2Cache(sender, shmem_msg);
          break;
 
+      case ShmemMsg::DRAM_WRITE_REQ:
+         // Store to a write-through LLC: the sender keeps the line, so the directory state does not change
+         MYLOG("WRITE THROUGH<%u @ %lx", sender, address);
+         sendDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(), msg_time, shmem_msg->getBlockType());
+         break;
+
       default:
          LOG_PRINT_ERROR("Unrecognized Shmem Msg Type: %u", shmem_msg_type);
          break;
@@ -1179,6 +1185,12 @@ DramDirectoryCntlr::processWbRepFromL2Cache(core_id_t sender, ShmemMsg* shmem_ms
 
    directory_entry->setOwner(INVALID_CORE_ID);
    directory_block_info->setDState(DirectoryState::SHARED);
+
+   // M -> S: no cache is responsible for the modified data any more, so memory must be updated now.
+   // This is the implicit write-back of Intel's MESI (SDM vol. 3A, p. 11-6) and the
+   // cleansing write of MESIF (Goodman & Hum 2009, sec. 2.1.1). Only MOESI's O state may defer it.
+   if (!shmem_msg->isClean())
+      sendDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(), now, shmem_msg->getBlockType());
 
    if (m_dram_directory_req_queue_list->size(address) != 0)
    {

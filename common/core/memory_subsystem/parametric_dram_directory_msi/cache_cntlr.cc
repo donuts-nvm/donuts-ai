@@ -757,6 +757,12 @@ namespace ParametricDramDirectoryMSI
 				releaseStackLock(ca_address, true);
 #endif
 			}
+			if (mem_op_type == Core::WRITE)
+			{
+				/* the store was done at the level where the port enters, without writeCacheBlock() */
+				CacheCntlr *entry = mem_origin == Core::mem_origin_t::ACCEL_LLC ? lastLevelCache() : m_next_cache_cntlr;
+				entry->writeThrough(ca_address, offset, NULL, data_length, ShmemPerfModel::_USER_THREAD);
+			}
 #ifndef PRIVATE_L2_OPTIMIZATION
 			if (!lock_all)
 				releaseStackLock(ca_address, true);
@@ -2032,13 +2038,7 @@ namespace ParametricDramDirectoryMSI
 			m_master->m_cache->accessSingleLine(ca_address + offset, Cache::STORE, data_buf, data_length,
 												getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD), update_replacement);
 			// Write-through cache - Write the next level cache also
-			if (m_cache_writethrough)
-			{
-				LOG_ASSERT_ERROR(m_next_cache_cntlr, "Writethrough enabled on last-level cache !?");
-				MYLOG("writethrough start");
-				m_next_cache_cntlr->writeCacheBlock(ca_address, offset, data_buf, data_length, ShmemPerfModel::_USER_THREAD);
-				MYLOG("writethrough done");
-			}
+			writeThrough(ca_address, offset, data_buf, data_length, ShmemPerfModel::_USER_THREAD);
 			break;
 
 		default:
@@ -2185,12 +2185,14 @@ namespace ParametricDramDirectoryMSI
 			   instead of an address, and with a message to the directory at the end. Merge? */
 
 			LOG_PRINT("Eviction: addr(0x%x)", evict_address);
+			bool evict_buf_written = false; // a previous level wrote modified data into evict_buf
 			if (!m_master->m_prev_cache_cntlrs.empty())
 			{
 				ScopedLock sl(getLock());
 				/* propagate the update to the previous levels. they will write modified data back to our evict buffer when needed */
 				m_master->m_evicting_address = evict_address;
 				m_master->m_evicting_buf = evict_buf;
+				m_master->m_evicting_buf_written = false;
 
 				SubsecondTime latency = SubsecondTime::Zero();
 				for (CacheCntlrList::iterator it = m_master->m_prev_cache_cntlrs.begin(); it != m_master->m_prev_cache_cntlrs.end(); it++)
@@ -2203,7 +2205,13 @@ namespace ParametricDramDirectoryMSI
 
 				m_master->m_evicting_address = 0;
 				m_master->m_evicting_buf = NULL;
+				evict_buf_written = m_master->m_evicting_buf_written;
 			}
+
+			/* The next level (or memory) lacks this line's data if we're a write-back cache and
+			   modified it, or if we're write-through and the back-invalidation above has just
+			   brought new data into the evict buffer. */
+			bool evict_dirty = evict_block_info.getCState() == CacheState::MODIFIED && (!m_cache_writethrough || evict_buf_written);
 
 			/* now properly get rid of the evicted line */
 
@@ -2215,48 +2223,20 @@ namespace ParametricDramDirectoryMSI
 			{
 				// Don't notify the next level, it may have already evicted the line itself and won't like our notifyPrevLevelEvict
 				// Make sure the line wasn't modified though (unless we're writethrough), else data would have been lost
-				if (!m_cache_writethrough)
-					LOG_ASSERT_ERROR(evict_block_info.getCState() != CacheState::MODIFIED, "Non-coherent cache is throwing away dirty data");
+				LOG_ASSERT_ERROR(!evict_dirty, "Non-coherent cache is throwing away dirty data");
 			}
 			else if (m_next_cache_cntlr)
 			{
-				if (m_cache_writethrough)
-				{
-					/* If we're a write-through cache the new data is in the next level already */
-				}
-				else
-				{
-					/* Send dirty block to next level cache. Probably we have an evict/victim buffer to do that when we're idle, so ignore timing */
-					if (evict_block_info.getCState() == CacheState::MODIFIED)
-						m_next_cache_cntlr->writeCacheBlock(evict_address, 0, evict_buf, getCacheBlockSize(), thread_num);
-				}
+				/* Send dirty block to next level cache. Probably we have an evict/victim buffer to do that when we're idle, so ignore timing */
+				if (evict_dirty)
+					m_next_cache_cntlr->writeCacheBlock(evict_address, 0, evict_buf, getCacheBlockSize(), thread_num);
 				m_next_cache_cntlr->notifyPrevLevelEvict(m_core_id_master, m_mem_component, evict_address);
 			}
 			else if (m_master->m_dram_cntlr)
 			{
-				if (evict_block_info.getCState() == CacheState::MODIFIED)
+				if (evict_dirty)
 				{
-					SubsecondTime t_now = getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD);
-
-					if (m_master->m_dram_outstanding_writebacks)
-					{
-						ScopedLock sl(getLock());
-						// Delay if all evict buffers are full
-						SubsecondTime t_issue = m_master->m_dram_outstanding_writebacks->getStartTime(t_now);
-						getMemoryManager()->incrElapsedTime(t_issue - t_now, ShmemPerfModel::_USER_THREAD);
-					}
-
-					// Access DRAM
-					SubsecondTime dram_latency;
-					HitWhere::where_t hit_where;
-					boost::tie<HitWhere::where_t, SubsecondTime>(hit_where, dram_latency) = accessDRAM(Core::WRITE, evict_address, false, evict_buf, block_type);
-
-					// Occupy evict buffer
-					if (m_master->m_dram_outstanding_writebacks)
-					{
-						ScopedLock sl(getLock());
-						m_master->m_dram_outstanding_writebacks->getCompletionTime(t_now, dram_latency);
-					}
+					writebackToDram(evict_address, evict_buf, block_type);
 				}
 			}
 			else
@@ -2274,7 +2254,8 @@ namespace ParametricDramDirectoryMSI
 												home_node_id /* receiver */,
 												evict_address,
 												evict_buf, getCacheBlockSize(),
-												HitWhere::UNKNOWN, &m_dummy_shmem_perf, thread_num, evict_block_info.getBlockType());
+												HitWhere::UNKNOWN, &m_dummy_shmem_perf, thread_num, evict_block_info.getBlockType(),
+												!evict_dirty /* clean: memory already holds the data */);
 				}
 				else
 				{
@@ -2488,6 +2469,10 @@ namespace ParametricDramDirectoryMSI
 			assert(data_length == getCacheBlockSize());
 			if (data_buf)
 				memcpy(m_master->m_evicting_buf + offset, data_buf, data_length);
+			/* insertCacheBlock() holds getLock() while it waits for this data, and passes it on
+			   once it has released the lock. Writing through from here could deadlock. */
+			m_master->m_evicting_buf_written = true;
+			return;
 		}
 		else
 		{
@@ -2497,11 +2482,79 @@ namespace ParametricDramDirectoryMSI
 			LOG_ASSERT_ERROR(cache_block_info->getCState() == CacheState::MODIFIED, "Got writeback for non-MODIFIED line");
 		}
 
-		if (m_cache_writethrough)
+		writeThrough(address, offset, data_buf, data_length, thread_num);
+	}
+
+	/* Forward a write done at this level to the next one, if this cache is write-through.
+
+	   Every caller already holds the stack lock of <address>'s set exclusively: the L1 miss
+	   path (upgraded), the L1 write-through store (lock_all), the accelerator port,
+	   doPrefetch and the network thread's directory handlers. After an LLC miss the network
+	   thread took it and passed it through to the user thread. That lock is a set of per-core
+	   pthread mutexes (SetLock), not recursive, so it must not be taken again here.
+	   The caller must not hold any getLock(): a direct DRAM access takes the LLC's. */
+	void
+	CacheCntlr::writeThrough(IntPtr address, UInt32 offset, Byte *data_buf, UInt32 data_length, ShmemPerfModel::Thread_t thread_num)
+	{
+		if (!m_cache_writethrough)
+			return;
+
+		if (m_next_cache_cntlr)
 		{
-			acquireStackLock(true);
+#ifdef PRIVATE_L2_OPTIMIZATION
+			acquireStackLock(address, true);
+#endif
 			m_next_cache_cntlr->writeCacheBlock(address, offset, data_buf, data_length, thread_num);
-			releaseStackLock(true);
+#ifdef PRIVATE_L2_OPTIMIZATION
+			releaseStackLock(address, true);
+#endif
+		}
+		else if (!m_perfect)
+		{
+			/* Last-level cache: memory is written in whole lines. The write is posted, as a
+			   writeback is: the core does not wait for DRAM (with direct DRAM access, only for
+			   a free evict buffer). */
+			Byte line_buf[getCacheBlockSize()];
+			retrieveCacheBlock(address, line_buf, thread_num, false);
+			CacheBlockInfo::block_type_t block_type = getCacheBlockInfo(address)->getBlockType();
+
+			if (m_master->m_dram_cntlr)
+				writebackToDram(address, line_buf, block_type);
+			else
+				getMemoryManager()->sendMsg(PrL1PrL2DramDirectoryMSI::ShmemMsg::DRAM_WRITE_REQ,
+											MemComponent::LAST_LEVEL_CACHE, MemComponent::TAG_DIR,
+											m_core_id /* requester */,
+											getHome(address) /* receiver */,
+											address,
+											line_buf, getCacheBlockSize(),
+											HitWhere::UNKNOWN, &m_dummy_shmem_perf, thread_num, block_type);
+		}
+	}
+
+	/* Write a line to a directly attached DRAM controller, through the LLC's evict buffers. */
+	void
+	CacheCntlr::writebackToDram(IntPtr address, Byte *data_buf, CacheBlockInfo::block_type_t block_type)
+	{
+		SubsecondTime t_now = getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD);
+
+		if (m_master->m_dram_outstanding_writebacks)
+		{
+			ScopedLock sl(getLock());
+			// Delay if all evict buffers are full
+			SubsecondTime t_issue = m_master->m_dram_outstanding_writebacks->getStartTime(t_now);
+			getMemoryManager()->incrElapsedTime(t_issue - t_now, ShmemPerfModel::_USER_THREAD);
+		}
+
+		// Access DRAM
+		SubsecondTime dram_latency;
+		HitWhere::where_t hit_where;
+		boost::tie<HitWhere::where_t, SubsecondTime>(hit_where, dram_latency) = accessDRAM(Core::WRITE, address, false, data_buf, block_type);
+
+		// Occupy evict buffer
+		if (m_master->m_dram_outstanding_writebacks)
+		{
+			ScopedLock sl(getLock());
+			m_master->m_dram_outstanding_writebacks->getCompletionTime(t_now, dram_latency);
 		}
 	}
 
@@ -2783,7 +2836,8 @@ namespace ParametricDramDirectoryMSI
 			Byte data_buf[getCacheBlockSize()];
 			for (CacheCntlrList::iterator it = m_master->m_prev_cache_cntlrs.begin(); it != m_master->m_prev_cache_cntlrs.end(); it++)
 				(*it)->updateCacheBlock(address, CacheState::INVALID, Transition::COHERENCY, NULL, ShmemPerfModel::_SIM_THREAD);
-			bool clean = getCacheState(address) != CacheState::MODIFIED;
+			// A write-through cache has already sent that data to memory.
+			bool clean = m_cache_writethrough || getCacheState(address) != CacheState::MODIFIED;
 			// std::cout << "Update Cache Block: " << __LINE__ << " "<<CStateString(CacheState::INVALID)<<std::endl;
 			updateCacheBlock(address, CacheState::INVALID, Transition::COHERENCY, data_buf, ShmemPerfModel::_SIM_THREAD);
 
@@ -2820,7 +2874,9 @@ namespace ParametricDramDirectoryMSI
 			// Update Shared Mem perf counters for access to L2 Cache
 			getMemoryManager()->incrElapsedTime(m_mem_component, CachePerfModel::ACCESS_CACHE_DATA_AND_TAGS, ShmemPerfModel::_SIM_THREAD);
 
-			// Write-Back the line
+			// Write-Back the line. Only a line modified here is newer than memory (a write-through
+			// cache has already sent it there); E copies, and S copies asked to forward, are not.
+			bool clean = m_cache_writethrough || cstate != CacheState::MODIFIED;
 			Byte data_buf[getCacheBlockSize()];
 			if (cstate != CacheState::SHARED_UPGRADING)
 			{
@@ -2835,7 +2891,7 @@ namespace ParametricDramDirectoryMSI
 										sender /* receiver */,
 										address,
 										data_buf, getCacheBlockSize(),
-										HitWhere::UNKNOWN, shmem_msg->getPerf(), ShmemPerfModel::_SIM_THREAD, shmem_msg->getBlockType());
+										HitWhere::UNKNOWN, shmem_msg->getPerf(), ShmemPerfModel::_SIM_THREAD, shmem_msg->getBlockType(), clean);
 		}
 		else
 		{
