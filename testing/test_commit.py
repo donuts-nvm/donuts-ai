@@ -196,7 +196,7 @@ def live(protocol: str) -> Callable[[Runner], None]:
     def case(run: Runner) -> None:
         stats = run.stats(['--', str(FFT_DIR / 'fft'), '-p', '4', '-m', '10'], SMALL, SETS, HALF, DONUTS, COUNT_OFTEN,
                           {'caching_protocol/variant': protocol, 'perf_model/l3_cache/cache_size': 16,
-                           'epoch/max_interval_time': 4 * EPOCH_NS, 'epoch/max_interval_instructions': EPOCH_INSTRUCTIONS}, cores=4)
+                           'epoch/max_interval_time': EPOCH_NS, 'epoch/max_interval_instructions': EPOCH_INSTRUCTIONS}, cores=4)
         check_commits(stats, 'cache_set_threshold', 'periodic_time', 'periodic_instructions')
     return case
 

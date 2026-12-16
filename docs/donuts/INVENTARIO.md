@@ -174,10 +174,14 @@ Limitações:
   diretório menor que a LLC isso é frequente, e o *log* terá de cobri-lo;
 - `EPOCH_PERSISTED` ocorre quando o controlador recebe a última escrita, não quando ela termina nas células;
 - a fila de escrita da NVM pode juntar escritas de épocas diferentes (`perf_model/dram/write_queue/merging`);
-- os núcleos não esperam as gravações, mas a fila de escrita cheia bloqueia as leituras. O valor `parallel_writes = 1`
-  de `[perf_model/dram/write_queue]` não tem fonte e limita a PCM a 64 B a cada 500 ns (128 MB/s). FFT `-m 14`, época de
-  100 µs, tempo simulado: 4,43 ms sem o mecanismo; com ele, 13,56 ms (1 gravação por vez), 5,17 ms (8), 4,55 ms (32) e
-  4,46 ms (sem a fila). `TODO(AUTHOR)`: definir o paralelismo antes de medir desempenho;
+- os núcleos não esperam as gravações, mas a fila de escrita cheia bloqueia as leituras, então o tempo simulado depende de
+  `[perf_model/dram/write_queue] parallel_writes`. Padrão: 8, a partir de Hay et al. (MICRO 2011,
+  <https://doi.org/10.1145/2155620.2155642>, seção 4.1.3 e Tabela 2): 8 bancos por *rank* e corrente para 560 bits por vez;
+  com gravação só dos bits alterados, em média 69 por bloco, cabem 8 blocos (conta nossa a partir desses dados). Sem gravação
+  diferencial cabe 1, e com *Flip-N-Write*, 2. Na PCM de 500 ns, 8 equivale a 1,02 GB/s. O valor é da PCM; para reproduzir o
+  Optane medido (2,3 GB/s por DIMM, Yang et al., FAST 2020) use 11 com os 300 ns de `technology = optane`. Os 12,8 GB/s da
+  tese são a taxa do canal (`per_controller_bandwidth`), não a de gravação nas células. FFT `-m 14`, época de 100 µs, tempo
+  simulado: 4,43 ms sem o mecanismo; com ele, 13,56 ms (1), 8,23 ms (2), 5,17 ms (8), 4,55 ms (32) e 4,46 ms (sem a fila);
 - não implementado: envio a partir dos conjuntos mais cheios (`fullest_first`).
 
 ## Defeitos conhecidos
