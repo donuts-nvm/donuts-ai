@@ -108,10 +108,11 @@ DramDirectoryCntlr::handleMsgFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
 
    MYLOG("begin for address %lx, %d in queue", address, m_dram_directory_req_queue_list->size(address));
 
-   if (shmem_msg_type == ShmemMsg::PERSIST_REQ)
+   if (shmem_msg_type == ShmemMsg::PERSIST_REQ || shmem_msg_type == ShmemMsg::LOG_REQ
+       || shmem_msg_type == ShmemMsg::LOG_CHECKPOINT_REQ)
    {
-      // Not about a block: there is nothing to look up
-      processPersistReqFromL2Cache(shmem_msg);
+      // For the memory controller: there is nothing to look up
+      forwardReqToDram(shmem_msg);
       return;
    }
 
@@ -1256,11 +1257,11 @@ DramDirectoryCntlr::processCommitReqFromL2Cache(core_id_t sender, ShmemMsg* shme
 }
 
 void
-DramDirectoryCntlr::processPersistReqFromL2Cache(ShmemMsg* shmem_msg)
+DramDirectoryCntlr::forwardReqToDram(ShmemMsg* shmem_msg)
 {
    // Goes after the writes that this directory has already sent to each memory controller
    for (const core_id_t dram_node : m_dram_controller_home_lookup->getCoreList())
-      getMemoryManager()->sendMsg(ShmemMsg::PERSIST_REQ,
+      getMemoryManager()->sendMsg(shmem_msg->getMsgType(),
             MemComponent::TAG_DIR, MemComponent::DRAM,
             shmem_msg->getRequester() /* requester */,
             dram_node /* receiver */,

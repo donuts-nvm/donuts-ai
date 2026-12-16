@@ -745,8 +745,6 @@ SubsecondTime DramPerfModelDetailed::getAccessLatency(SubsecondTime pkt_time, UI
                                                        DramCntlrInterface::access_t access_type,
                                                        ShmemPerf *perf, bool is_metadata)
 {
-   (void)access_type; // Currently unused - could be used for read/write differentiation
-
    // Parse address into DRAM components using the configured mapping
    DramAddress addr = m_address_mapping->parse(address);
 
@@ -1062,8 +1060,9 @@ SubsecondTime DramPerfModelDetailed::getAccessLatency(SubsecondTime pkt_time, UI
             ++m_page_conflict_data_to_data;
 
          // Add precharge (close) delay - this is the conflict penalty
-         conflict_delay = m_bank_close_delay;
-         t_now += m_bank_close_delay;
+         const SubsecondTime closed = closeRow(crb, t_now);
+         conflict_delay = closed - t_now;
+         t_now = closed;
          ++m_page_miss;
          
          // Track per-type misses
@@ -1172,6 +1171,7 @@ SubsecondTime DramPerfModelDetailed::getAccessLatency(SubsecondTime pkt_time, UI
    if (!is_metadata) m_total_bank_group_avail_delay_data += group_avail_delay;
 
    //--- Stage 7: Column Access (CAS) ---
+   accessColumn(crb, access_type, t_now);
    t_now += m_dram_access_cost;
    perf->updateTime(t_now, ShmemPerf::DRAM_DEVICE);
 

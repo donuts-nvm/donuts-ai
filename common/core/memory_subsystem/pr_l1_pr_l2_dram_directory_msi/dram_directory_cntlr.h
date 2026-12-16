@@ -57,7 +57,7 @@ namespace PrL1PrL2DramDirectoryMSI
          void processFlushRepFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg);
          void processWbRepFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg);
          void processCommitReqFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg);
-         void processPersistReqFromL2Cache(ShmemMsg* shmem_msg);
+         void forwardReqToDram(ShmemMsg* shmem_msg);
          void sendDataToNUCA(IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now, bool count, CacheBlockInfo::block_type_t block_type);
          void sendDataToDram(IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now, CacheBlockInfo::block_type_t block_type);
 

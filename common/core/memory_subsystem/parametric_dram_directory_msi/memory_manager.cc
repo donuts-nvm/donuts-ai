@@ -4,6 +4,7 @@
 #include "nuca_cache.h"
 #include "dram_cache.h"
 #include "hybrid_dram_cntlr.h"
+#include "log_nvm_cntlr.h"
 #include "tiered_dram_cntlr.h"
 #include "simulator.h"
 #include "log.h"
@@ -302,6 +303,12 @@ namespace ParametricDramDirectoryMSI
 																			   getShmemPerfModel(),
 																			   getCacheBlockSize(), m_dram_controller_home_lookup);
 				Sim()->getStatsManager()->logTopology("hybrid-dram-cntlr", core->getId(), core->getId());
+			}
+			else if (const auto log = donuts::loadLogParameters(getCacheBlockSize()))
+			{
+				m_dram_cntlr = new donuts::LogNvmCntlr(this, getShmemPerfModel(), getCacheBlockSize(),
+				                                        m_dram_controller_home_lookup, *log);
+				Sim()->getStatsManager()->logTopology("dram-cntlr", core->getId(), core->getId());
 			}
 			else
 			{

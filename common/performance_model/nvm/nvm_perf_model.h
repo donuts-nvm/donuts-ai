@@ -27,6 +27,11 @@ public:
    SubsecondTime getAccessLatency(SubsecondTime pkt_time, UInt64 pkt_size, core_id_t requester, IntPtr address,
                                   DramCntlrInterface::access_t access_type, ShmemPerf* perf, bool is_metadata) final;
 
+   // The next writes do not reach the cells before this time (the log, which goes first). Needs the
+   // write queue, without which nobody waits for a write
+   void setWriteBarrier(const SubsecondTime not_before) { m_write_barrier = not_before; }
+   [[nodiscard]] NvmWriteQueue* getWriteQueue() { return m_write_queue ? &*m_write_queue : nullptr; }
+
 protected:
    NvmPerfModel(core_id_t core_id, UInt32 cache_block_size, const String& technology, const String& name);
 
@@ -47,6 +52,7 @@ private:
    const SubsecondTime m_write_cost;
 
    std::optional<NvmWriteQueue> m_write_queue;
+   SubsecondTime m_write_barrier = SubsecondTime::Zero();
 
    SubsecondTime m_total_access_latency;
    SubsecondTime m_total_read_access_latency;

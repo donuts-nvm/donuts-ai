@@ -7,12 +7,15 @@
 #include "hooks_manager.h"
 #include "hybrid_memory.h"
 #include "log.h"
+#include "log_nvm_cntlr.h"
 #include "parametric_dram_directory_msi/memory_manager.h"
 #include "network.h"
 #include "nvm_perf_model.h"
+#include "shmem_perf_model.h"
 #include "simulator.h"
 #include "stats.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 
@@ -41,11 +44,14 @@ CommitCntlr::CommitCntlr(ParametricDramDirectoryMSI::CacheCntlr& llc, const Stri
     m_set_factory(name, "perf_model/" + parameters.configName, llc.m_core_id_master, CacheBase::SHARED_CACHE,
                   parameters.associativity, llc.m_cache_block_size),
     m_threshold(DirtyAwareSetFactory::loadThreshold("perf_model/" + parameters.configName + "/cache_threshold", llc.m_core_id_master,
-                                                    parameters.num_sets * parameters.associativity, DEFAULT_THRESHOLD))
+                                                    parameters.num_sets * parameters.associativity, DEFAULT_THRESHOLD)),
+    m_log(loadLogParameters(llc.m_cache_block_size).has_value())
 {
    checkConfiguration(parameters);
 
    m_sets.reserve(parameters.num_sets);
+   if (m_log)
+      m_block_eids.resize(static_cast<size_t>(parameters.num_sets) * parameters.associativity);
    m_dummy_shmem_perf.disable();
 
    registerStatsMetric("commit", llc.m_core_id_master, "blocks", &m_num_blocks);
@@ -200,6 +206,10 @@ CommitCntlr::writeBlocks(UInt64)
 {
    LOG_ASSERT_ERROR(m_committing, "The epochs of DONUTS can only be committed by its CommitCntlr, which locks the caches");
 
+   // Ahead of the writes, on the same path: the records reach the cells first
+   if (m_log)
+      sendLogCheckpointReq();
+
    auto& cache = *m_llc.getCache();
    for (size_t i = 0; i < m_sets.size(); ++i)
    {
@@ -233,10 +243,21 @@ CommitCntlr::writeBlock(const IntPtr address)
 
    ShmemMsg message(ShmemMsg::COMMIT_REQ, MemComponent::LAST_LEVEL_CACHE, MemComponent::TAG_DIR, m_llc.m_core_id_master,
                     address, data, sizeof(data), &m_dummy_shmem_perf, block->getBlockType());
-   send(message, m_llc.getHome(address));
+   send(message, m_llc.getHome(address), m_time);
 
    ++m_num_blocks;
    m_num_collected += collected;
+}
+
+core_id_t
+CommitCntlr::getDirectory() const
+{
+   const auto& directories = m_llc.m_tag_directory_home_lookup->getCoreList();
+   const auto& controllers = m_llc.getMemoryManager()->getDramControllerHomeLookup()->getCoreList();
+   LOG_ASSERT_ERROR(directories.size() == 1 && controllers.size() == 1,
+                    "DONUTS needs a single tag directory and memory controller, as a system with one LLC has, not %zu and %zu",
+                    directories.size(), controllers.size());
+   return directories.front();
 }
 
 // Messages between two nodes keep their order and there is a single path to the NVM, so this one arrives after
@@ -244,25 +265,79 @@ CommitCntlr::writeBlock(const IntPtr address)
 void
 CommitCntlr::sendPersistReq(const UInt64 eid)
 {
-   const auto& directories = m_llc.m_tag_directory_home_lookup->getCoreList();
-   const auto& controllers = m_llc.getMemoryManager()->getDramControllerHomeLookup()->getCoreList();
-   LOG_ASSERT_ERROR(directories.size() == 1 && controllers.size() == 1,
-                    "DONUTS needs a single tag directory and memory controller, as a system with one LLC has, not %zu and %zu",
-                    directories.size(), controllers.size());
-
    PersistMarker marker{ this, eid };
    ShmemMsg message(ShmemMsg::PERSIST_REQ, MemComponent::LAST_LEVEL_CACHE, MemComponent::TAG_DIR, m_llc.m_core_id_master,
                     0, reinterpret_cast<Byte*>(&marker), sizeof(marker), &m_dummy_shmem_perf, CacheBlockInfo::DATA);
-   send(message, directories.front());
+   send(message, getDirectory(), m_time);
+}
+
+void
+CommitCntlr::sendLogCheckpointReq()
+{
+   ShmemMsg message(ShmemMsg::LOG_CHECKPOINT_REQ, MemComponent::LAST_LEVEL_CACHE, MemComponent::TAG_DIR,
+                    m_llc.m_core_id_master, 0, nullptr, 0, &m_dummy_shmem_perf, CacheBlockInfo::DATA);
+   send(message, getDirectory(), m_time);
+}
+
+void
+CommitCntlr::addFill(const IntPtr address)
+{
+   const std::lock_guard guard(m_fills_lock);
+   m_fills.emplace_back(address, m_epoch.getCurrentEID());
+}
+
+void
+CommitCntlr::endFill(const IntPtr address)
+{
+   UInt64 eid = m_epoch.getCurrentEID();
+   {
+      const std::lock_guard guard(m_fills_lock);
+      // The oldest request for this address, if the block was asked for more than once
+      const auto fill = std::ranges::find(m_fills, address, &std::pair<IntPtr, UInt64>::first);
+      if (fill != m_fills.end())
+      {
+         eid = fill->second;
+         std::erase_if(m_fills, [=](const auto& entry) { return entry.first == address; });
+      }
+   }
+   getBlockEid(address) = eid;
+}
+
+UInt64&
+CommitCntlr::getBlockEid(const IntPtr address)
+{
+   IntPtr tag;
+   UInt32 set_index, way = 0;
+   m_llc.getCache()->splitAddress(address, tag, set_index);
+   const auto* const block = m_sets[set_index]->find(tag, &way);
+   LOG_ASSERT_ERROR(block, "Address %" PRIxPTR " is not in the last-level cache", address);
+   return m_block_eids[static_cast<size_t>(set_index) * m_sets[set_index]->getAssociativity() + way];
+}
+
+// The block goes from clean to modified, which is the first time in the current epoch: it was clean after
+// the last commit. The value that the NVM has is that of the end of the previous epoch
+void
+CommitCntlr::logModification(const IntPtr address, ShmemPerfModel& perf)
+{
+   UInt64& eid          = getBlockEid(address);
+   const UInt64 current = m_epoch.getCurrentEID();
+   if (eid == current)
+      return;
+   eid = current;
+
+   const auto thread = Sim()->getCoreManager()->amiUserThread() ? ShmemPerfModel::_USER_THREAD : ShmemPerfModel::_SIM_THREAD;
+   ShmemMsg message(ShmemMsg::LOG_REQ, MemComponent::LAST_LEVEL_CACHE, MemComponent::TAG_DIR, m_llc.m_core_id_master,
+                    address, nullptr, 0, &m_dummy_shmem_perf, CacheBlockInfo::DATA);
+   send(message, m_llc.getHome(address), perf.getElapsedTime(thread));
 }
 
 // As MemoryManager::sendMsg(), which takes the time from the clock of a thread. A commit has its own time:
 // the clock of a core does not belong to the thread that commits because of a timeout
 void
-CommitCntlr::send(ShmemMsg& message, const core_id_t receiver) const
+CommitCntlr::send(ShmemMsg& message, const core_id_t receiver, const SubsecondTime time) const
 {
    const std::unique_ptr<Byte[]> buffer(message.makeMsgBuf());
-   NetPacket packet(m_time, SHARED_MEM_1, m_llc.m_core_id_master, receiver, message.getMsgLen(), buffer.get());
+   NetPacket packet(time, SHARED_MEM_1, m_llc.m_core_id_master, receiver, message.getMsgLen(), buffer.get());
    Sim()->getCoreManager()->getCoreFromID(m_llc.m_core_id_master)->getNetwork()->netSend(packet);
 }
 

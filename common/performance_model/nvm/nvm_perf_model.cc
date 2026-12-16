@@ -151,7 +151,7 @@ NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_si
    else if (m_write_queue)
    {
       // The sender waits until the queue accepts the write, and not until the cells hold it
-      write_queue_delay = m_write_queue->write(address, pkt_time, access_cost);
+      write_queue_delay = m_write_queue->write(address, pkt_time, access_cost, m_write_barrier);
       access_cost       = SubsecondTime::Zero();
    }
 

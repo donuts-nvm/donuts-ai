@@ -1702,7 +1702,7 @@ namespace ParametricDramDirectoryMSI
 					MYLOG("Silent upgrade from E -> M for address %lx", address);
 					cache_block_info->setCState(CacheState::MODIFIED);
 					if (m_master->m_commit_cntlr)
-						m_master->m_commit_cntlr->trackState(address, CacheState::EXCLUSIVE, CacheState::MODIFIED);
+						m_master->m_commit_cntlr->trackState(address, CacheState::EXCLUSIVE, CacheState::MODIFIED, *getShmemPerfModel());
 				}
 				else if (m_master->m_dram_cntlr)
 				{
@@ -1945,6 +1945,9 @@ namespace ParametricDramDirectoryMSI
 	void
 	CacheCntlr::processExReqToDirectory(IntPtr address, CacheBlockInfo::block_type_t block_type)
 	{
+		if (m_master->m_commit_cntlr)
+			m_master->m_commit_cntlr->startFill(address);
+
 		// We need to send a request to the Dram Directory Cache
 		MYLOG("EX REQ>%d @ %lx", getHome(address), address);
 
@@ -1984,6 +1987,9 @@ namespace ParametricDramDirectoryMSI
 	void
 	CacheCntlr::processShReqToDirectory(IntPtr address, CacheBlockInfo::block_type_t block_type)
 	{
+		if (m_master->m_commit_cntlr)
+			m_master->m_commit_cntlr->startFill(address);
+
 		MYLOG("SH REQ @ %lx", address);
 		// std::cout<<"Send Message from address: "<<std::hex<<address<<" processShReqToDirectory\n";
 		getMemoryManager()->sendMsg(PrL1PrL2DramDirectoryMSI::ShmemMsg::SH_REQ,
@@ -2090,7 +2096,7 @@ namespace ParametricDramDirectoryMSI
 	{
 		SharedCacheBlockInfo *cache_block_info = getCacheBlockInfo(address);
 		if (m_master->m_commit_cntlr)
-			m_master->m_commit_cntlr->trackState(address, cache_block_info->getCState(), cstate);
+			m_master->m_commit_cntlr->trackState(address, cache_block_info->getCState(), cstate, *getShmemPerfModel());
 		cache_block_info->setCState(cstate);
 		return cache_block_info;
 	}
@@ -2452,7 +2458,7 @@ namespace ParametricDramDirectoryMSI
 		LOG_ASSERT_ERROR((current_cstate == CacheState::INVALID) || (current_cstate == new_cstate) || !m_coherent,
 						 "state didn't change as we wanted: %c instead of %c", CStateString(current_cstate), CStateString(new_cstate));
 		if (m_master->m_commit_cntlr)
-			m_master->m_commit_cntlr->trackState(address, old_cstate, current_cstate);
+			m_master->m_commit_cntlr->trackState(address, old_cstate, current_cstate, *getShmemPerfModel());
 		if (out_buf && !buf_written)
 		{
 			MYLOG("cache_block_info: %c", cache_block_info ? 'y' : 'n');

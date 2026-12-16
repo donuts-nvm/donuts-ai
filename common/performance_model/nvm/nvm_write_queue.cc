@@ -13,7 +13,8 @@ NvmWriteQueue::NvmWriteQueue(const Parameters& parameters) :
 }
 
 SubsecondTime
-NvmWriteQueue::write(const IntPtr address, const SubsecondTime now, const SubsecondTime write_cost)
+NvmWriteQueue::write(const IntPtr address, const SubsecondTime now, const SubsecondTime write_cost,
+                     const SubsecondTime not_before)
 {
    SubsecondTime delay    = getBlockedDelay(now);
    SubsecondTime accepted = std::max(now + delay, m_last);
@@ -41,7 +42,9 @@ NvmWriteQueue::write(const IntPtr address, const SubsecondTime now, const Subsec
       }
 
       const auto writer         = std::ranges::min_element(m_writers);
-      const SubsecondTime start = std::max(accepted, *writer);
+      const SubsecondTime ready = std::max(accepted, *writer);
+      const SubsecondTime start = std::max(ready, not_before);
+      m_statistics.total_barrier_delay += start - ready;
       *writer                   = start + write_cost;
       const auto position       = std::ranges::upper_bound(m_entries, *writer, {}, &Entry::completion);
       m_entries.insert(position, { address, start, *writer });

@@ -42,6 +42,10 @@ class DramCntlrInterface
       virtual boost::tuple<SubsecondTime, HitWhere::where_t> putDataToDram(IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now,bool is_matadata) = 0;
       UInt32 getCacheBlockSize() { return m_cache_block_size; }
       void handleMsgFromTagDirectory(core_id_t sender, PrL1PrL2DramDirectoryMSI::ShmemMsg* shmem_msg);
+
+      // The messages of a log, which only a controller that keeps one receives (donuts::LogNvmCntlr)
+      virtual void handleLogReq(IntPtr address, core_id_t requester, SubsecondTime now);
+      virtual void handleLogCheckpointReq(core_id_t requester, SubsecondTime now);
 };
 
 #endif // __DRAM_CNTLR_INTERFACE_H

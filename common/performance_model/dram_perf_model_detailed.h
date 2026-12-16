@@ -319,6 +319,15 @@ class DramPerfModelDetailed : public DramPerfModel
       void recordRowClose(UInt32 bank, bool is_metadata);
       void recordPTWComplete();                 // Record completed PTW trace
 
+   protected:
+      // Extension points for memories whose rows cost differently (non-volatile memories).
+      // Bank indexes are flat: channel, rank and bank.
+
+      // The open row of the bank is closed to open another one. Returns when the bank is free to open it
+      virtual SubsecondTime closeRow(UInt64 bank, SubsecondTime now) { return now + m_bank_close_delay; }
+      // A column of the open row of the bank is accessed
+      virtual void accessColumn(UInt64 bank, DramCntlrInterface::access_t access_type, SubsecondTime now) {}
+
    public:
       DramPerfModelDetailed(core_id_t core_id, UInt32 cache_block_size, AddressHomeLookup* address_home_lookup, const String& suffix = "");
 

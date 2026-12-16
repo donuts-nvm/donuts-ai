@@ -31,12 +31,16 @@ public:
       UInt64 full                     = 0;// writes that found the queue full
       SubsecondTime total_write_delay = SubsecondTime::Zero();
       SubsecondTime total_read_delay  = SubsecondTime::Zero();
+      // By which the barriers put off the start of the writes in the cells
+      SubsecondTime total_barrier_delay = SubsecondTime::Zero();
    };
 
    explicit NvmWriteQueue(const Parameters& parameters);
 
-   // Latency until the queue accepts a write that keeps the memory busy for write_cost
-   SubsecondTime write(IntPtr address, SubsecondTime now, SubsecondTime write_cost);
+   // Latency until the queue accepts a write that keeps the memory busy for write_cost. The write does
+   // not reach the cells before not_before: nobody waits for that, but it keeps its entry meanwhile
+   SubsecondTime write(IntPtr address, SubsecondTime now, SubsecondTime write_cost,
+                       SubsecondTime not_before = SubsecondTime::Zero());
 
    // How long a read that arrives now is held back
    SubsecondTime read(SubsecondTime now);

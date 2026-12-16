@@ -92,7 +92,7 @@ _cmake_flags += $(CMAKE_ARGS)
 _generator = $(if $(wildcard $(BUILD_DIR)/CMakeCache.txt),,\
              $(if $(shell command -v ninja 2>/dev/null),-G Ninja,))
 
-.PHONY: all deps configure build clean distclean dist regress regress_scripting regress_riscv_isa regress_configs regress_qemu regress_pacsim regress_magic validate_pacsim regress_apps regress_virtuoso regress_crash_consistency regress_watchdog regress_epoch regress_nvm regress_replacement regress_commit regress_stats_init riscv-ime-check doc-verify doxygen help
+.PHONY: all deps configure build clean distclean dist regress regress_scripting regress_riscv_isa regress_configs regress_qemu regress_pacsim regress_magic validate_pacsim regress_apps regress_virtuoso regress_crash_consistency regress_watchdog regress_epoch regress_nvm regress_replacement regress_commit regress_log regress_stats_init riscv-ime-check doc-verify doxygen help
 
 all: build
 
@@ -246,6 +246,9 @@ regress_replacement:
 
 regress_commit:
 	@$(SIM_ROOT)/testing/test_commit.py $(_failfast)
+
+regress_log:
+	@$(SIM_ROOT)/testing/test_log.py $(_failfast)
 
 regress_stats_init:
 	@$(SIM_ROOT)/testing/test_stats_init.py $(_failfast)

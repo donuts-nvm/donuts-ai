@@ -54,8 +54,26 @@ void DramCntlrInterface::handleMsgFromTagDirectory(core_id_t sender, PrL1PrL2Dra
          donuts::CommitCntlr::handlePersistReq(shmem_msg->getDataBuf(), shmem_msg->getDataLength());
          break;
 
+      case PrL1PrL2DramDirectoryMSI::ShmemMsg::LOG_REQ:
+         handleLogReq(shmem_msg->getAddress(), shmem_msg->getRequester(), msg_time);
+         break;
+
+      case PrL1PrL2DramDirectoryMSI::ShmemMsg::LOG_CHECKPOINT_REQ:
+         handleLogCheckpointReq(shmem_msg->getRequester(), msg_time);
+         break;
+
       default:
          LOG_PRINT_ERROR("Unrecognized Shmem Msg Type: %u", shmem_msg_type);
          break;
    }
+}
+
+void DramCntlrInterface::handleLogReq(IntPtr, core_id_t, SubsecondTime)
+{
+   LOG_PRINT_ERROR("This memory controller keeps no log");
+}
+
+void DramCntlrInterface::handleLogCheckpointReq(core_id_t, SubsecondTime)
+{
+   LOG_PRINT_ERROR("This memory controller keeps no log");
 }

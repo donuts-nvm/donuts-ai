@@ -43,7 +43,7 @@ repositório. Consulte-a junto com esta.
 | LLC/controlador DONUTS | `crash_consistency/donuts/cache/{last_level_cache,cache_cntlr}.cc` | opera | exige LLC unificada e *write-back*; ver D8 e D10 |
 | `COMMIT_REQ` no diretório | `pr_l1_pr_l2_dram_directory_msi/dram_directory_cntlr.cc` | opera | grava na NVM e passa M→S |
 | `NvmCntlr` DONUTS (LoR/LoW) | `crash_consistency/donuts/nvm/nvm_cntlr.cc` | **esboço**: só repassa | LoR/LoW operam em `donuts_7.4` e `donuts-old` |
-| `LogRowBuffer` | idem | criado, **não usado** | |
+| `LogRowBuffer` | idem | criado, **não usado** | no 9.0 deste repositório, ver "*Log* com LoR" |
 | `EpochPredictor` | `crash_consistency/donuts/nvm/epoch_predictor.cc` | criado, **não consultado** | ver D5 |
 | `WriteBufferPerfModel` | `common/performance_model/write_buffer_perf_model.*` | existe | ver D3; em `donuts_7.4`, o *write buffer* é a divisão do atraso de fila (`nvm_perf_model_constant.cc`, "FIX-ME: Gambiarra") |
 | `HOOK_EPOCH_PERSISTED` | `common/system/hooks_manager.h` | declarado, **nunca emitido** | |
@@ -168,10 +168,10 @@ Recusa, com erro: memória principal que não seja NVM, NUCA, DRAM como cache da
 
 Limitações:
 
-- sem *log*, não há recuperação: uma queda no meio do *commit* deixa a NVM com parte da época;
+- sem recuperação: com ou sem *log* (seção seguinte), uma queda não é tratada;
 - desempenho otimista: não se cobram a pausa dos núcleos, o recolhimento das L1/L2 (só contado) nem a leitura da LLC;
 - se o diretório remove a entrada de um bloco M, o Sniper grava o bloco no meio da época (`processNullifyReq`); com um
-  diretório menor que a LLC isso é frequente, e o *log* terá de cobri-lo;
+  diretório menor que a LLC isso é frequente; com a LoR, o *row buffer* de *log* é fechado antes dessa escrita;
 - `EPOCH_PERSISTED` ocorre quando o controlador recebe a última escrita, não quando ela termina nas células;
 - a fila de escrita da NVM pode juntar escritas de épocas diferentes (`perf_model/dram/write_queue/merging`);
 - os núcleos não esperam as gravações, mas a fila de escrita cheia bloqueia as leituras, então o tempo simulado depende de
@@ -183,6 +183,41 @@ Limitações:
   tese são a taxa do canal (`per_controller_bandwidth`), não a de gravação nas células. FFT `-m 14`, época de 100 µs, tempo
   simulado: 4,43 ms sem o mecanismo; com ele, 13,56 ms (1), 8,23 ms (2), 5,17 ms (8), 4,55 ms (32) e 4,46 ms (sem a fila);
 - não implementado: envio a partir dos conjuntos mais cheios (`fullest_first`).
+
+## *Log* com LoR no 9.0
+
+Implementado em 16/12/2026, em `common/crash_consistency/donuts/log/`; suíte `make regress_log`. Desligado por padrão.
+Uso:
+
+```sh
+-c memory_organizations/nvm -g --crash_consistency/mechanism=donuts -g --perf_model/nvm/log_policy=lor \
+-g --perf_model/nvm/log_row_buffer/size=4096 -g --perf_model/nvm/log_row_buffer/flush_latency=40 \
+-g --perf_model/dram/write_queue/merging=false
+```
+
+`size` (bytes) e `flush_latency` (ns) não têm padrão; `record_size` é 64 B. A capacidade é `size / record_size`.
+
+Comportamento (Cap. 4 da tese; onde ela e o artigo divergem, vale a tese, por decisão do autor):
+
+- cada leitura da NVM gera um registro (`LogNvmCntlr`), sem custo enquanto o banco de *log* está livre;
+- a primeira modificação, numa época, de um bloco que está na LLC desde uma anterior gera um `LOG_REQ`, sem dado no
+  canal. A LLC guarda a época de cada bloco (`CommitCntlr::m_block_eids`): a da requisição à memória ou a da última
+  modificação registrada;
+- o *commit* envia `LOG_CHECKPOINT_REQ` antes das escritas, que não chegam às células antes de o *row buffer* fechar;
+- o *row buffer* fecha quando enche, no *commit* e antes de uma escrita cujo registro ainda está nele. O fechamento
+  ocupa o banco por `flush_latency`: quem o encheu não espera; esperam as leituras que chegam durante o fechamento e as
+  escritas que dependem dele (estas, mantendo a entrada na fila de escrita);
+- fora da região de interesse os registros são contados, mas não custam tempo.
+
+Estatísticas (`log.*`): `records`, `requests` (primeiras modificações), `flushes-full`, `flushes-checkpoint`,
+`flushes-order`, `total-read-delay` e `total-write-delay`.
+
+Exige `write_queue` ligada e sem junção de escritas (ela ignora a época, D3).
+
+Limitações: um único banco de *log*, sem bancos nem linhas de dados (R4 continua pendente); sem regiões de *log*,
+`CKP` sem marca de época persistida, sem conteúdo dos registros e sem recuperação; gravações do *log* nas células não
+são contadas em bytes nem em energia; o artigo (§6.1.2) cobra o fechamento do pedido que estoura o *buffer*, e aqui
+quem paga é quem vem depois.
 
 ## Defeitos conhecidos
 

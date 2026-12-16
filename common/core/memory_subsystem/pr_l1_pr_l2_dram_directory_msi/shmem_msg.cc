@@ -104,6 +104,8 @@ namespace PrL1PrL2DramDirectoryMSI
          case INV_REP:
          case DRAM_READ_REQ:
          case PERSIST_REQ:    // the number of the epoch in place of the address
+         case LOG_REQ:
+         case LOG_CHECKPOINT_REQ:
             // msg_type + address
             // msg_type - 1 byte
             return (1 + sizeof(IntPtr));

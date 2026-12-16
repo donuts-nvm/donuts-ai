@@ -8,7 +8,9 @@
 #include "subsecond_time.h"
 
 #include <atomic>
+#include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 class CacheSet;
@@ -18,6 +20,7 @@ class CacheCntlr;
 class CacheParameters;
 }
 namespace PrL1PrL2DramDirectoryMSI { class ShmemMsg; }
+class ShmemPerfModel;
 
 namespace donuts
 {
@@ -36,8 +39,12 @@ namespace donuts
 // thread that commits can hold no other set lock, and a callback of the epoch hooks, which runs in the middle
 // of a commit, can neither access the memory hierarchy nor wait for a thread that does.
 //
-// Not modelled yet: the log (so there is no recovery), the write buffer, and the pause of the cores. The
-// collection of the values from the L1 and L2 takes no time, but it is counted.
+// With a log (perf_model/nvm/log_policy = lor, see donuts::LogNvmCntlr), a commit first tells the memory
+// to close the log row buffer, and the first modification in an epoch of a block that the LLC has had
+// since an earlier one asks the memory to record its value. The LLC keeps the epoch of each block for that.
+//
+// Not modelled: recovery, the write buffer, and the pause of the cores. The collection of the values from
+// the L1 and L2 takes no time, but it is counted.
 class CommitCntlr
 {
 public:
@@ -57,12 +64,26 @@ public:
    // unlocked meanwhile, but is locked on return
    void prepareInsertion(IntPtr address, core_id_t requester, SubsecondTime now);
 
-   // This address of the LLC, whose set the caller has locked, went from one state to another. Every change has
-   // to be reported: the counters of dirty blocks depend on it
-   void trackState(const IntPtr address, const CacheState::cstate_t old_state, const CacheState::cstate_t new_state)
+   // The LLC is going to ask the directory for this address, which it does not have
+   void startFill(const IntPtr address)
    {
+      if (m_log)
+         addFill(address);
+   }
+
+   // This address of the LLC, whose set the caller has locked, went from one state to another. Every change has
+   // to be reported: the counters of dirty blocks and the log depend on it. perf: the clocks of the caller
+   void trackState(const IntPtr address, const CacheState::cstate_t old_state, const CacheState::cstate_t new_state,
+                   ShmemPerfModel& perf)
+   {
+      if (m_log && old_state == CacheState::INVALID && new_state != CacheState::INVALID)
+         endFill(address);
       if (DirtyAwareCacheSet::isDirty(old_state) != DirtyAwareCacheSet::isDirty(new_state))
+      {
          updateNumDirty(address, old_state, new_state);
+         if (m_log && DirtyAwareCacheSet::isDirty(new_state))
+            logModification(address, perf);
+      }
    }
 
    // The memory controller received the data of a PERSIST_REQ
@@ -96,6 +117,15 @@ private:
 
    ShmemPerf m_dummy_shmem_perf;
 
+   const bool m_log;
+   // By set and way, the epoch of the record of each block: that in which it was read, or modified later.
+   // Protected by the set locks
+   std::vector<UInt64> m_block_eids;
+   // Addresses asked to the directory and the epoch of the request, which is the one of the read of the
+   // NVM unless a commit happens meanwhile (then the block only gets a record that it did not need)
+   std::vector<std::pair<IntPtr, UInt64>> m_fills;
+   std::mutex m_fills_lock;
+
    static void checkConfiguration(const ParametricDramDirectoryMSI::CacheParameters& parameters);
 
    // Why the epoch has to end before an insertion in this set, if it has
@@ -113,7 +143,15 @@ private:
    void writeBlocks(UInt64 epoch);
    void writeBlock(IntPtr address);
    void sendPersistReq(UInt64 eid);
-   void send(PrL1PrL2DramDirectoryMSI::ShmemMsg& message, core_id_t receiver) const;
+   void sendLogCheckpointReq();
+   void send(PrL1PrL2DramDirectoryMSI::ShmemMsg& message, core_id_t receiver, SubsecondTime time) const;
+   // The only tag directory of the system
+   [[nodiscard]] core_id_t getDirectory() const;
+
+   void addFill(IntPtr address);
+   void endFill(IntPtr address);
+   void logModification(IntPtr address, ShmemPerfModel& perf);
+   [[nodiscard]] UInt64& getBlockEid(IntPtr address);
 
    void handleTimeout(UInt64 epoch);
 };

@@ -40,6 +40,9 @@ namespace PrL1PrL2DramDirectoryMSI
             COMMIT_REQ,    // a modified block is written to memory and becomes clean, but the cache keeps it
             // Cache > tag directory > DRAM
             PERSIST_REQ,   // follows the last write of the epoch on each path
+            // Cache > tag directory > DRAM, the log of DONUTS (donuts::LogNvmCntlr)
+            LOG_REQ,             // the memory records the value of a block, which it does not send
+            LOG_CHECKPOINT_REQ,  // CKP: goes ahead of the writes of a commit and closes the log row buffer
 
             MAX_MSG_TYPE = NULLIFY_REQ,
             NUM_MSG_TYPES = MAX_MSG_TYPE - MIN_MSG_TYPE + 1

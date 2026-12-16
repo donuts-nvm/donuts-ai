@@ -31,6 +31,7 @@
 // To inspect the caches, their locks, the directory and the contents of the memory
 #define private public
 #define protected public
+#include "region_cache.h"
 #include "cache_cntlr.h"
 #include "config.hpp"
 #include "core_manager.h"
@@ -679,6 +680,66 @@ void testStress(const bool timeouts, const String& reason = "cache_set_threshold
            observer.commits, by_threshold, reason.c_str(), observer.total_blocks, observer.max_collected, writes);
 }
 
+// With LoR (testing/test_log.py): a block gets a record when the NVM is read, and again at its first
+// modification in each later epoch, if it stayed in the cache. The sets hold up to half of modified blocks
+void testLog()
+{
+   const IntPtr a = inSet(0, 0), only_read = inSet(1, 0), only_written = inSet(2, 0);
+   // Nobody waits for a LOG_REQ, so wait for it to arrive. One that should not exist is caught by the check
+   // after the next commit, whose PERSIST_REQ follows it on the same path
+   const auto expect = [](const UInt64 requests, const char* when) {
+      const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      while (stat("log", "requests") < requests && std::chrono::steady_clock::now() < limit)
+         std::this_thread::yield();
+      CHECK(stat("log", "requests") == requests, "{}: {} requests, expected {}", when, stat("log", "requests"), requests);
+      CHECK(stat("log", "records") == stat("dram", "reads") + requests, "{}: {} records, {} reads", when,
+            stat("log", "records"), stat("dram", "reads"));
+   };
+
+   read(0, a);
+   write(0, a, 1);
+   read(0, only_read);
+   write(0, only_written, 1);
+   expect(0, "modified in the epoch of the read");
+
+   commit();
+   waitPersisted();
+   CHECK(stat("log", "flushes-checkpoint") == 1, "{} flushes at the commit", stat("log", "flushes-checkpoint"));
+   expect(0, "after the commit");
+   write(0, a, 2);
+   expect(1, "first modification in a later epoch");
+   write(0, a, 3);
+   write(0, a + 8, 4);
+   expect(1, "modified again in the same epoch");
+
+   commit();
+   waitPersisted();
+   expect(1, "after the commit of the second epoch");
+   commit();
+   waitPersisted();
+   write(0, only_read, 5);
+   expect(2, "read two epochs ago");
+   write(0, a, 6);
+   expect(3, "once per epoch");
+
+   // A write miss that ends the epoch: the NVM was read, and the record made, before the commit
+   commit();
+   waitPersisted();
+   const UInt32 ways = llc().getCache()->getAssociativity();
+   for (UInt32 block = 0; block < ways / 2; ++block)
+      write(0, inSet(3, block), 1);
+   for (UInt32 block = ways / 2; block < ways; ++block)// no free way is left
+      read(0, inSet(3, block));
+   const UInt64 eid = epoch().getCurrentEID(), requests = stat("log", "requests");
+   write(0, inSet(3, ways), 1);
+   CHECK(epoch().getCurrentEID() == eid + 1, "the set did not end the epoch");
+   waitPersisted();
+   expect(requests + 1, "inserted after the commit of the epoch that read it");
+   commit();
+   waitPersisted();
+   expect(requests + 1, "after the last commit");
+}
+
 // Misuse: the caches are not locked. The mechanism has to notice it, not the observer, which would come first
 void testForeignCommit()
 {
@@ -687,6 +748,38 @@ void testForeignCommit()
 }
 
 // The MMU would modify the L2 without telling the LLC
+// The regions of the EpochPredictor in a cache of the simulator (testing/test_log.py)
+void testPredictor()
+{
+   // One set of two ways. With lru, the region used least recently leaves
+   donuts::SimRegionCache lru("predictor-lru", 0, 2, 2, "lru");
+   CHECK(!lru.access(1), "a region in an empty cache");
+   CHECK(!lru.insert(1) && !lru.insert(2), "a region left a set with room");
+   CHECK(lru.access(1) && lru.access(2) && lru.access(1), "a region is not there");
+   CHECK(lru.insert(3), "no region left a full set");
+   CHECK(lru.access(1) && lru.access(3) && !lru.access(2), "not the least recently used one left");
+   lru.erase(1);
+   CHECK(!lru.access(1) && !lru.insert(4), "an erased region keeps its room");
+   CHECK(lru.access(3) && lru.access(4), "a region is not there");
+
+   // Two sets: a region only competes with those of its set
+   donuts::SimRegionCache two_sets("predictor-sets", 0, 2, 1, "lru");
+   CHECK(!two_sets.insert(1) && !two_sets.insert(2), "regions of different sets competed");
+   CHECK(two_sets.insert(3) && !two_sets.access(1) && two_sets.access(2), "a region left the wrong set");
+
+   // Any other policy: a new region enters, and one of the others leaves
+   donuts::SimRegionCache random("predictor-random", 0, 4, 4, "random");
+   for (UInt64 region = 1; region <= 100; ++region)
+   {
+      CHECK(random.insert(region) == (region > 4), "region {}", region);
+      CHECK(random.access(region), "region {} is not there", region);
+   }
+   UInt64 present = 0;
+   for (UInt64 region = 1; region <= 100; ++region)
+      present += random.access(region);
+   CHECK(present == 4, "{} regions in a cache of 4", present);
+}
+
 void testPayload()
 {
    read(0, BASE);
@@ -699,7 +792,7 @@ void run(UInt64)
       { "states", testStates }, { "two-cores", testTwoCores }, { "threshold", testThreshold }, { "order", testOrder }, { "locks", testLocks }, { "stress", [] { testStress(false); } },
       { "stress-timeouts", [] { testStress(true); } },
       { "stress-cache", [] { testStress(true, "cache_threshold"); } }, { "cache-threshold", testCacheThreshold }, { "both-thresholds", testBothThresholds }, { "counters", testCounters },
-      { "foreign-commit", testForeignCommit }, { "payload", testPayload }
+      { "foreign-commit", testForeignCommit }, { "payload", testPayload }, { "log", testLog }, { "predictor", testPredictor }
    };
    cases.at(getenv("COMMIT_CASE"))();
    finish("PASS");
