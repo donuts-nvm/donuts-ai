@@ -214,9 +214,14 @@ Implementados em 17/12/2026, sem *commit* no git. Chaves: `HOW-TO-USE.md`, seç�
 
 - `WriteBuffer` (`common/performance_model/write_buffer.{h,cc}`, teste em `testing/write_buffer/`): entre caches, em
   `CacheCntlr::chargeWriteBuffer`; da LLC à memória, `sendToWriteBuffer`, liberado pela mensagem `WRITE_BUFFER_REQ`.
-  Só modela tempo; `writeback` por coerência não passa por ele. Uma entrada só ocupa o intervalo entre a sua escrita e
-  o fim dela: os acessos chegam fora de ordem, e uma escrita não espera pelas de instantes posteriores (o defeito que
-  fazia o *baseline* lbm levar 379,6 ms em vez de 265,4 ms).
+  Só modela tempo; `writeback` por coerência não passa por ele. Quem espera vaga forma fila: uma
+  escrita encontra à frente todas as que chegaram até o seu instante e não saíram; a que chega num instante posterior
+  não a atrasa (os acessos vêm fora de ordem). Verificado em 17/12/2026 contra uma referência que guarda todas as
+  entradas (6 milhões de operações aleatórias) e contra um modelo independente de fila FIFO com N lugares (3 milhões de
+  escritas). Defeitos da primeira versão, corrigidos: escrita futura atrasava a anterior; escritas simultâneas num
+  buffer cheio não faziam fila; na rajada, entradas ainda ocupadas eram esquecidas e a espera não era contada; quem
+  esperava era liberado cedo quando havia mais escritas que lugares. Medidas com *write buffer* finito anteriores a essas
+  correções não valem.
 - `NvmWriteQueue`: `ReadPriority` e `reorder` (teste em `testing/nvm/nvm_write_queue_test.cc`). Com `frfcfs`, a fila é
   avançada por acessos e por `HOOK_PERIODIC`.
 - A persistência de uma época conta a partir do aceite da última escrita na fila (`NvmPerfModel::acceptWrites`); antes
