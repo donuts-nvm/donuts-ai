@@ -109,7 +109,7 @@ DramDirectoryCntlr::handleMsgFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
    MYLOG("begin for address %lx, %d in queue", address, m_dram_directory_req_queue_list->size(address));
 
    if (shmem_msg_type == ShmemMsg::PERSIST_REQ || shmem_msg_type == ShmemMsg::LOG_REQ
-       || shmem_msg_type == ShmemMsg::LOG_CHECKPOINT_REQ)
+       || shmem_msg_type == ShmemMsg::LOG_CHECKPOINT_REQ || shmem_msg_type == ShmemMsg::WRITE_BUFFER_REQ)
    {
       // For the memory controller: there is nothing to look up
       forwardReqToDram(shmem_msg);

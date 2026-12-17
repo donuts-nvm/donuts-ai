@@ -3,9 +3,11 @@
 // Define to re-enable DramAccessCount
 //#define ENABLE_DRAM_ACCESS_COUNT
 
+#include <optional>
 #include <unordered_map>
 
 #include "dram_perf_model.h"
+#include "nvm_write_queue.h"
 #include "shmem_msg.h"
 #include "shmem_perf.h"
 #include "fixed_types.h"
@@ -29,6 +31,8 @@ namespace PrL1PrL2DramDirectoryMSI
          AccessCountMap* m_dram_access_count;
          DramPerfModel* m_dram_perf_model;
          UInt64 m_reads, m_writes;
+         // perf_model/dram/write_queue of a DRAM; an NVM model has its own
+         std::optional<NvmWriteQueue> m_write_queue;
 
          ShmemPerf m_dummy_shmem_perf;
 
@@ -54,6 +58,8 @@ namespace PrL1PrL2DramDirectoryMSI
          virtual void disablePerfModel() { m_dram_perf_model->disable(); }
          // With an NVM, the epoch may only be persisted when its writes are in the cells (NvmPerfModel::persist)
          SubsecondTime finishEpoch(SubsecondTime now) override;
+         SubsecondTime getWriteAcceptance(SubsecondTime now) override;
+         bool notifyNextWrite(std::function<void(SubsecondTime)> done) override;
          SubsecondTime getWriteCompletion(SubsecondTime now) override;
          
          DramPerfModel* getDramPerfModel() { return m_dram_perf_model; }

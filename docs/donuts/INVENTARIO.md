@@ -184,7 +184,7 @@ Limitações:
   simulado: 4,43 ms sem o mecanismo; com ele, 13,56 ms (1), 8,23 ms (2), 5,17 ms (8), 4,55 ms (32) e 4,46 ms (sem a fila);
 - com `persist/mode = burst` (padrão), todos os blocos são enviados no próprio *commit*.
 
-### Persistência em segundo plano (`persist/mode = write_buffer`)
+### Persistência em segundo plano (`persist/mode = paced`)
 
 Implementada em 17/12/2026, ainda sem *commit* no git. Comportamento e chaves: `HOW-TO-USE.md`, seção 4.1.
 
@@ -192,12 +192,36 @@ Implementada em 17/12/2026, ainda sem *commit* no git. Comportamento e chaves: `
   recebe em S (`copyDataFromNextLevel`), e toda escrita volta à LLC (`beforeWrite`).
 - Controle de fluxo: mensagens `COMMIT_ACK_REQ` e `COMMIT_ACK_REP` (LLC, diretório, memória), com a resposta no instante
   em que a escrita sai da fila (`NvmWriteQueue::getLastCompletion`).
+- Ritmo: o Sniper processa uma mensagem assim que ela é enviada, mesmo que o instante simulado dela seja futuro. Por
+  isso a resposta só é registrada, e a escrita seguinte sai quando o relógio global chega a esse instante
+  (`HOOK_PERIODIC`, no máximo um *quantum* da barreira depois, com o carimbo do instante da resposta). Sem isso a época
+  inteira era persistida no futuro, e as leituras não viam as escritas (teste `drain-pacing`).
 - Ordem: `PersistOrder` (`persist_order.{h,cc}`), teste de unidade em `testing/log/persist_order_test.cc`.
 - Verificação: casos `drain-*` de `testing/test_commit.py` (estados, dois núcleos, contadores e estresse com valores,
   três protocolos) e `persist-background*`.
+- Defeito corrigido (MSI, aborto `Tried to read in next-level cache`): entre dois núcleos à espera da mesma resposta
+  do diretório o *lock* do conjunto podia ficar livre, e um *commit* rebaixava o bloco já concedido ao seguinte.
+  `CommitCntlr::lockSets` agora espera o fim do atendimento (`CacheMasterCntlr::m_serving_replies`). Reproduzido com um
+  atraso artificial nessa passagem (1 falha em 4 sem a correção, 0 em 20 com ela); sem o atraso, 3 em 10. No burst a
+  falha é possível pelo código, mas não apareceu em 10 execuções.
 - Limitações: a escrita em bloco pendente e a substituição não esperam vaga na fila (só a fila de escrita cheia atrasa as
   leituras); uma leitura não é atendida pela própria fila (seção do *write buffer* na tese); a pausa do *commit* que
   espera a época anterior é aplicada quando a memória responde, no próximo acesso de cada núcleo (`core_pause`).
+
+### *Write buffers* e controlador de escrita (todos os sistemas)
+
+Implementados em 17/12/2026, sem *commit* no git. Chaves: `HOW-TO-USE.md`, seção 4.7.
+
+- `WriteBuffer` (`common/performance_model/write_buffer.{h,cc}`, teste em `testing/write_buffer/`): entre caches, em
+  `CacheCntlr::chargeWriteBuffer`; da LLC à memória, `sendToWriteBuffer`, liberado pela mensagem `WRITE_BUFFER_REQ`.
+  Só modela tempo; `writeback` por coerência não passa por ele. Uma entrada só ocupa o intervalo entre a sua escrita e
+  o fim dela: os acessos chegam fora de ordem, e uma escrita não espera pelas de instantes posteriores (o defeito que
+  fazia o *baseline* lbm levar 379,6 ms em vez de 265,4 ms).
+- `NvmWriteQueue`: `ReadPriority` e `reorder` (teste em `testing/nvm/nvm_write_queue_test.cc`). Com `frfcfs`, a fila é
+  avançada por acessos e por `HOOK_PERIODIC`.
+- A persistência de uma época conta a partir do aceite da última escrita na fila (`NvmPerfModel::acceptWrites`); antes
+  contava a chegada do pedido, e a pausa do *commit* saía quase de graça (teste `drain-stall`).
+- `nvm_banks.cfg` usa o mapeamento `xor` (conflito entre o bloco lido e o substituído).
 
 ## *Logs* do DONUTS no 9.0: LoR, LoW e híbrido
 

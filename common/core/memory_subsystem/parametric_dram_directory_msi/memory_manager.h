@@ -151,6 +151,7 @@ namespace ParametricDramDirectoryMSI
 		}
 
 		void enableModels();
+		[[nodiscard]] bool isEnabled() const { return m_enabled; }
 		void disableModels();
 
 

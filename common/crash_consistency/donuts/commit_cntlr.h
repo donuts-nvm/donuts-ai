@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <queue>
 #include <utility>
 #include <vector>
 
@@ -38,10 +39,12 @@ namespace donuts
 // the whole cache (<LLC>/cache_threshold), or at the limits of the [epoch] section. It is persisted after the
 // memory controller processed all its writes.
 //
-// With persist/mode = write_buffer, a commit only does step 1 and leaves the blocks pending, still modified,
+// With persist/mode = paced, a commit only does step 1 and leaves the blocks pending, still modified,
 // to be written in the background in the order of persist/order (see PersistOrder):
 //   - at most persist/max_occupancy of the write queue of the NVM in writes in flight. The memory answers
-//     each one when it leaves the queue (COMMIT_ACK_REP), and the answer sends the next one;
+//     each one when it leaves the queue (COMMIT_ACK_REP), and the next one leaves at the time of that answer.
+//     The simulator processes a message as soon as it is sent, whatever its simulated time, so the answer is
+//     only recorded, and the next write waits for the global time to get there (HOOK_PERIODIC);
 //   - a write of the running epoch to a pending block sends the old value first;
 //   - a pending block may be evicted, which writes it back. It does not count for the thresholds;
 //   - only one epoch is persisted at a time: a commit that finds blocks of the previous one still here
@@ -104,7 +107,7 @@ public:
    }
 
    // The LLC, whose set the caller has locked, is going to write to a block at the request of a cache above.
-   // With persist/mode = write_buffer, the value of the committed epoch leaves first, if it is still here
+   // With persist/mode = paced, the value of the committed epoch leaves first, if it is still here
    void beforeWrite(const IntPtr address, const SubsecondTime now)
    {
       if (m_draining.load(std::memory_order_relaxed))
@@ -115,20 +118,27 @@ public:
    // be written. A cache above may only have it SHARED: a write has to come back to the LLC
    [[nodiscard]] bool isPending(IntPtr address);
 
-   // The memory wrote one of the blocks sent in the background. The caller holds no lock
-   void handleWriteAck(SubsecondTime now);
+   // The memory will have written, at this time, one of the blocks sent in the background
+   void handleWriteAck(SubsecondTime answered);
+   // The same, told by the memory controller itself: there is one commit controller that paces its writes
+   static void handleWriteAnswer(SubsecondTime answered);
 
-   // Ends the persistence if no pending block is left, after the messages that wrote them
+   // Ends the persistence if no pending block is left. Whoever took pending blocks out of the cache calls this
+   // after the messages that wrote them, and before unlocking their set: until then nobody else ends it
    void finishIfDrained(const SubsecondTime now)
    {
-      if (m_draining.load(std::memory_order_relaxed))
-         finishDrain(now);
+      if (!m_draining.load(std::memory_order_relaxed))
+         return;
+      endReleases();
+      finishDrain(now);
    }
 
    // The memory controller received the data of a PERSIST_REQ
    static void handlePersistReq(const Byte* data, UInt32 length, SubsecondTime persisted);
 
 private:
+   static inline CommitCntlr* s_paced = nullptr;
+
    // Follows the last write of an epoch
    struct PersistMarker
    {
@@ -191,16 +201,22 @@ private:
    bool m_predicted        = false;// the running epoch has its region: the first one does not
    core_id_t m_trigger_core = 0;   // of the commit in progress
 
-   // persist/mode = write_buffer: the blocks of a committed epoch stay modified in the LLC ("pending") until
+   // persist/mode = paced: the blocks of a committed epoch stay modified in the LLC ("pending") until
    // they are written. Null: they all leave in the commit
    std::unique_ptr<PersistOrder> m_order;
    UInt32 m_max_in_flight = 0;
-   UInt32 m_in_flight     = 0;// writes not answered yet
+   UInt32 m_in_flight     = 0;// writes whose answer has not arrived in simulated time
+   // The times of the answers that are still to come in simulated time. Protected by m_drain_lock
+   std::priority_queue<SubsecondTime, std::vector<SubsecondTime>, std::greater<>> m_answers;
+   std::atomic<UInt64> m_next_answer_fs{ UINT64_MAX };// the earliest of them
    // By set and way, the address of the pending block, if there is one. The address, and not a mark: a block
    // that leaves the cache is not found by its tag anymore. Lock order: set locks, then m_drain_lock
    std::vector<IntPtr> m_pending;
    std::atomic<UInt32> m_num_pending{ 0 };
+   UInt64 m_num_pending_stat = 0;// the same, for the statistics
    std::mutex m_drain_lock;
+   // Pending blocks released whose messages with the data may not have been sent. Protected by m_drain_lock
+   UInt32 m_num_releasing = 0;
    std::atomic<bool> m_draining{ false };
    UInt64 m_drain_eid = 0;
    SubsecondTime m_drain_committed;
@@ -215,6 +231,12 @@ private:
 
    void createDrain(const ParametricDramDirectoryMSI::CacheParameters& parameters);
    void startDrain(UInt64 eid);
+   // Releases the places of the writes answered until this time, and sends the blocks that take them
+   void handlePeriodic(UInt64 time_fs);
+   // While there is a place in flight and a pending block. The caller holds no lock
+   void fillPlaces(SubsecondTime now);
+   // With m_drain_lock held: forgets the earliest answer and returns its time
+   SubsecondTime takeAnswer();
    // Sends the pending block of this way. The set and m_drain_lock are held
    void sendPending(UInt32 set_index, UInt32 way, SubsecondTime now);
    // The next one of the order, which is of this set
@@ -224,6 +246,7 @@ private:
    void writePending(IntPtr address, SubsecondTime now);
    void dropPending(IntPtr address);
    void finishDrain(SubsecondTime now);
+   void endReleases();
    void clearPending(size_t index);
    [[nodiscard]] size_t getBlockIndex(UInt32 set_index, UInt32 way) const;
    // The way whose pending block has this address

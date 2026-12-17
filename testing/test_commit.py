@@ -17,6 +17,7 @@ Usage:
 """
 
 import argparse
+import itertools
 import contextlib
 import os
 import pathlib
@@ -43,9 +44,10 @@ Options = dict[str, object]
 Stats = dict[str, int]
 
 PERSIST = 'crash_consistency/donuts/persist/'
-ORDERS = ('sequential', 'fullest_first', 'balanced')
+# PERSIST_ORDERS=balanced runs the cases of the write buffer with that order only
+ORDERS = tuple(os.environ.get('PERSIST_ORDERS', 'sequential,fullest_first,balanced').split(','))
 # A short queue, so that the commits find blocks of the previous epoch still in the cache
-DRAIN: Options = {PERSIST + 'mode': 'write_buffer', 'perf_model/dram/write_queue/num_entries': 4}
+DRAIN: Options = {PERSIST + 'mode': 'paced', PERSIST + 'order': ORDERS[0], 'perf_model/dram/write_queue/num_entries': 4}
 
 DONUTS: Options = {'crash_consistency/mechanism': 'donuts'}
 SMALL: Options = {'perf_model/l1_dcache/cache_size': 4, 'perf_model/l2_cache/cache_size': 8,
@@ -146,8 +148,13 @@ def check_commits(stats: Stats, *reasons: str) -> None:
     check(stats['dram.writes'] == blocks + released, f'{stats["dram.writes"]} writes to the NVM, {blocks} blocks committed, {released} released')
     check(stats['L3.evict-M'] == released, f'{stats["L3.evict-M"]} modified blocks evicted, {released} of them of a committed epoch')
     check(stats['epoch.current_eid'] == commits + 1, f'epoch {stats["epoch.current_eid"]} after {commits} commits')
-    check(stats['epoch.persisted_eid'] == commits, f'{stats["epoch.persisted_eid"]} epochs persisted, {commits} committed')
-    check(0 < stats['commit.blocks-collected'] <= blocks, f'{stats["commit.blocks-collected"]} of {blocks} blocks collected')
+    # With the write buffer, the simulation may end while the last epoch is still being written
+    pending = stats.get('commit.blocks-pending', 0)
+    persisted = stats['epoch.persisted_eid']
+    check(persisted == commits or (pending > 0 and persisted == commits - 1),
+          f'{persisted} epochs persisted, {commits} committed, {pending} blocks still to be written')
+    collected = stats['commit.blocks-collected']
+    check(0 < collected <= blocks + released + pending, f'{collected} of {blocks + released + pending} blocks collected')
 
 
 def trace_set(run: Runner) -> None:
@@ -203,33 +210,41 @@ def live(protocol: str, *options: Options) -> Callable[[Runner], None]:
     def case(run: Runner) -> None:
         stats = run.stats(['--', str(FFT_DIR / 'fft'), '-p', '4', '-m', '10'], SMALL, SETS, HALF, DONUTS, COUNT_OFTEN,
                           {'caching_protocol/variant': protocol, 'perf_model/l3_cache/cache_size': 16,
-                           'epoch/max_interval_time': EPOCH_NS, 'epoch/max_interval_instructions': EPOCH_INSTRUCTIONS},
+                           'epoch/max_interval_time': EPOCH_NS,
+                           # The commits of the sets restart the count, and a run does not repeat: with the whole
+                           # interval, at times only one or two epochs reached it
+                           'epoch/max_interval_instructions': EPOCH_INSTRUCTIONS // 2},
                           *options, cores=4)
+        print('   ', protocol, {name.removeprefix('epoch.commits-'): value for name, value in stats.items() if name.startswith('epoch.commits-') and value})
         check_commits(stats, 'cache_set_threshold', 'periodic_time', 'periodic_instructions')
     return case
 
 
 
 
-def persist_in_background(config: str = '') -> Callable[[Runner], None]:
+def persist_in_background(config: str = '', extra: Options = {}) -> Callable[[Runner], None]:
     """With the write buffer, the blocks of an epoch leave after its commit, and every epoch that ended is persisted."""
     def case(run: Runner) -> None:
-        few = {'perf_model/dram/write_queue/num_entries': 8}
+        few = {'perf_model/dram/write_queue/num_entries': 8, **extra}
         burst = run.replay(DONUTS, SETS, few, config=config)
         check(burst['dram-write-queue.full'] > 0, 'the bursts of the commits do not fill the queue')
         for order in ORDERS:
-            stats = run.replay(DONUTS, SETS, few, {PERSIST + 'mode': 'write_buffer', PERSIST + 'order': order},
+            stats = run.replay(DONUTS, SETS, few, {PERSIST + 'mode': 'paced', PERSIST + 'order': order},
                                config=config)
             print('   ', order, {key: stats.get(key) for key in ('commit.blocks', 'commit.stalls', 'commit.blocks-forced',
                   'commit.blocks-rewritten', 'commit.blocks-released', 'dram-write-queue.full', 'epoch.current_eid', 'epoch.persisted_eid',
-                  'thread.elapsed_time')}, 'burst', burst['dram-write-queue.full'], burst['thread.elapsed_time'])
+                  'thread.elapsed_time', 'dram-write-queue.total-write-delay', 'dram-write-queue.total-read-delay')},
+                  'burst', {key: burst.get(key) for key in ('dram-write-queue.full', 'thread.elapsed_time',
+                  'dram-write-queue.total-write-delay', 'dram-write-queue.total-read-delay')})
             check(stats['commit.blocks'] > 100, f'{order}: only {stats["commit.blocks"]} blocks committed')
             check(stats['dram.writes'] == stats['commit.blocks'] + stats['commit.blocks-released'],
                   f'{order}: {stats["dram.writes"]} writes, {stats["commit.blocks"]} blocks, {stats["commit.blocks-released"]} released')
             check(stats['dram-write-queue.total-read-delay'] < burst['dram-write-queue.total-read-delay'],
                   f'{order}: the reads wait as long as before')
             check(stats['epoch.current_eid'] - stats['epoch.persisted_eid'] <= 1, f'{order}: epochs were not persisted')
-            check(stats['dram-write-queue.full'] < burst['dram-write-queue.full'], f'{order}: the queue fills as before')
+            # Not the number of times the queue was full: writes that end together free several entries at once
+            check(stats['dram-write-queue.total-write-delay'] < burst['dram-write-queue.total-write-delay'],
+                  f'{order}: the writes wait for the queue as before')
     return case
 
 
@@ -262,6 +277,8 @@ def persist_at_cells(banks: bool) -> Callable[[Runner], None]:
     def case(run: Runner) -> None:
         slow: Options = {'perf_model/nvm/banks/cell_write_latency' if banks else 'perf_model/pcm/write_latency': SLOW_NS}
         config = 'nvm_banks' if banks else ''
+        # A queue that never fills up: without the option, the memory has each write as soon as it arrives
+        slow = {**slow, 'perf_model/dram/write_queue/num_entries': 65535}
         off, on = (run.replay(DONUTS, SETS, slow, {PERSIST_AT_CELLS: value}, config=config) for value in ('false', 'true'))
         commits = sum(value for name, value in on.items() if name.startswith('epoch.commits-'))
         check(commits > 2, f'only {commits} commits')
@@ -272,6 +289,10 @@ def persist_at_cells(banks: bool) -> Callable[[Runner], None]:
         check(latency_on >= minimum, f'with the option: {latency_on} fs for {commits} epochs, less than {minimum}')
     return case
 
+
+# Writes held in the queue until a writer is free; and a write buffer of 4 blocks below the last-level cache
+FRFCFS: Options = {'perf_model/dram/write_queue/scheduler': 'frfcfs'}
+BUFFER: Options = {'perf_model/l3_cache/write_buffer/mode': 'finite', 'perf_model/l3_cache/write_buffer/num_entries': 4}
 
 CASES: dict[str, Callable[[Runner], None]] = {
     **{f'states-{protocol}': harness('states', protocol, 1) for protocol in PROTOCOLS},
@@ -295,17 +316,31 @@ CASES: dict[str, Callable[[Runner], None]] = {
     'trace-time': trace_limit('max_interval_time', EPOCH_NS, 'periodic_time'),
     'trace-instructions': trace_limit('max_interval_instructions', EPOCH_INSTRUCTIONS, 'periodic_instructions'),
     **{f'live-{protocol}': live(protocol) for protocol in PROTOCOLS},
-    # The same coherence cases with persist/mode = write_buffer
+    # The same coherence cases with persist/mode = paced
+    **{f'{name}-states-{protocol}': harness('states', protocol, 1, DRAIN, options)
+       for name, options in (('frfcfs', FRFCFS), ('buffer', BUFFER)) for protocol in PROTOCOLS},
+    **{f'{name}-drain-stress-{protocol}': harness('stress-timeouts', protocol, 4, HALF, DRAIN, options)
+       for name, options in (('frfcfs', FRFCFS), ('buffer', BUFFER)) for protocol in PROTOCOLS},
+    **{f'{name}-burst-stress-{protocol}': harness('stress-timeouts', protocol, 4, HALF, options)
+       for name, options in (('frfcfs', FRFCFS), ('buffer', BUFFER)) for protocol in PROTOCOLS},
+    **{f'frfcfs-drain-live-{protocol}': live(protocol, DRAIN, FRFCFS) for protocol in PROTOCOLS},
+    **{f'buffer-drain-live-{protocol}': live(protocol, DRAIN, BUFFER) for protocol in PROTOCOLS},
+    'buffer-live-mesi': live('mesi', BUFFER),
+    'drain-pacing': harness('pacing', 'mesi', 1, DRAIN),
+    # A write buffer larger than the queue does not let more writes in flight
+    'drain-pacing-buffer': harness('pacing', 'mesi', 1, DRAIN, BUFFER, {'perf_model/l3_cache/write_buffer/num_entries': 16}),
+    'drain-stall': harness('stall', 'mesi', 1, DRAIN, {'perf_model/dram/write_queue/parallel_writes': 1}),
     **{f'drain-states-{protocol}': harness('states', protocol, 1, DRAIN) for protocol in PROTOCOLS},
     **{f'drain-two-cores-{protocol}': harness('two-cores', protocol, 2, DRAIN) for protocol in PROTOCOLS},
     **{f'drain-counters-{protocol}': harness('counters', protocol, 2, BOTH, DRAIN) for protocol in PROTOCOLS},
     **{f'drain-stress-{cores}-{protocol}': harness('stress', protocol, cores, DRAIN, {PERSIST + 'order': order})
-       for cores in (1, 2, 4) for protocol, order in zip(PROTOCOLS, ORDERS)},
+       for cores in (1, 2, 4) for protocol, order in zip(PROTOCOLS, itertools.cycle(ORDERS))},
     **{f'drain-stress-timeouts-{protocol}': harness('stress-timeouts', protocol, 4, HALF, DRAIN) for protocol in PROTOCOLS},
     **{f'drain-stress-directory-{protocol}': harness('stress-timeouts', protocol, 4, HALF, SMALL_DIRECTORY, DRAIN) for protocol in PROTOCOLS},
     **{f'drain-stress-cache-{protocol}': harness('stress-cache', protocol, 4, CACHE, DRAIN) for protocol in PROTOCOLS},
     **{f'drain-live-{protocol}': live(protocol, DRAIN) for protocol in PROTOCOLS},
     'persist-background': persist_in_background(),
+    'persist-background-frfcfs': persist_in_background('nvm_banks', {'perf_model/dram/write_queue/scheduler': 'frfcfs'}),
     'persist-background-banks': persist_in_background('nvm_banks'),
     'persist-at-cells': persist_at_cells(banks=False),
     'persist-at-cells-banks': persist_at_cells(banks=True),

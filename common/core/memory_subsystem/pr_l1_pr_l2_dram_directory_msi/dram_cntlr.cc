@@ -49,6 +49,25 @@ DramCntlr::DramCntlr(MemoryManagerBase* memory_manager,
    m_dram_access_count = new AccessCountMap[DramCntlrInterface::NUM_ACCESS_TYPES];
    registerStatsMetric(name, memory_manager->getCore()->getId(), "reads", &m_reads);
    registerStatsMetric(name, memory_manager->getCore()->getId(), "writes", &m_writes);
+
+   // Only the whole main memory: the tiers of a hybrid memory have their own controllers
+   if (name == "dram" && !NvmPerfModel::loadTechnology())
+      if (const auto queue = NvmPerfModel::loadWriteQueue())
+      {
+         LOG_ASSERT_ERROR(Sim()->getCfg()->getString("perf_model/dram/write_queue/scheduler") == "fifo",
+                          "perf_model/dram/write_queue/scheduler = frfcfs needs an NVM");
+         m_write_queue.emplace(*queue);
+      }
+   if (m_write_queue)
+   {
+      auto& statistics        = m_write_queue->getStatistics();
+      const core_id_t core_id = memory_manager->getCore()->getId();
+      registerStatsMetric("dram-write-queue", core_id, "writes", &statistics.writes);
+      registerStatsMetric("dram-write-queue", core_id, "merged", &statistics.merged);
+      registerStatsMetric("dram-write-queue", core_id, "full", &statistics.full);
+      registerStatsMetric("dram-write-queue", core_id, "total-write-delay", &statistics.total_write_delay);
+      registerStatsMetric("dram-write-queue", core_id, "total-read-delay", &statistics.total_read_delay);
+   }
 }
 
 DramCntlr::~DramCntlr()
@@ -65,6 +84,22 @@ DramCntlr::getWriteCompletion(const SubsecondTime now)
    auto* const nvm   = dynamic_cast<NvmPerfModel*>(m_dram_perf_model);
    auto* const queue = nvm ? nvm->getWriteQueue() : nullptr;
    return queue ? std::max(now, queue->getLastCompletion()) : now;
+}
+
+bool
+DramCntlr::notifyNextWrite(std::function<void(SubsecondTime)> done)
+{
+   auto* const nvm = dynamic_cast<NvmPerfModel*>(m_dram_perf_model);
+   return nvm && nvm->notifyNextWrite(std::move(done));
+}
+
+SubsecondTime
+DramCntlr::getWriteAcceptance(const SubsecondTime now)
+{
+   auto* const nvm = dynamic_cast<NvmPerfModel*>(m_dram_perf_model);
+   if (nvm)
+      return nvm->acceptWrites(now);
+   return m_write_queue ? std::max(now, m_write_queue->getLastAcceptance()) : now;
 }
 
 SubsecondTime
@@ -134,6 +169,11 @@ DramCntlr::runDramPerfModel(core_id_t requester, SubsecondTime time, IntPtr addr
    UInt64 pkt_size = getCacheBlockSize();
    
    SubsecondTime dram_access_latency = m_dram_perf_model->getAccessLatency(time, pkt_size, requester, address, access_type, perf,is_metadata);
+   // As in NvmPerfModel: a write is done for its sender when the queue takes it, and the queue may hold reads
+   if (m_write_queue && access_type == WRITE)
+      return m_write_queue->write(address, time, dram_access_latency);
+   if (m_write_queue)
+      return dram_access_latency + m_write_queue->read(time);
    return dram_access_latency;
 }
 

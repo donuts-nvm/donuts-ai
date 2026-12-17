@@ -341,6 +341,13 @@ class DramPerfModelDetailed : public DramPerfModel
       ~DramPerfModelDetailed();
 
       SubsecondTime getAccessLatencyUnmodelled(SubsecondTime pkt_time, UInt64 pkt_size, core_id_t requester, IntPtr address);
+      // Whether the row of this address is the one open in its bank, for a scheduler of writes
+      [[nodiscard]] bool isRowOpen(IntPtr address) const
+      {
+         const DramAddress at = m_address_mapping->parse(address);
+         return m_banks[(at.channel * m_num_ranks * m_num_banks) + (at.rank * m_num_banks) + at.bank].open_page == at.page;
+      }
+
       SubsecondTime getAccessLatency(SubsecondTime pkt_time, UInt64 pkt_size, core_id_t requester, IntPtr address, DramCntlrInterface::access_t access_type, ShmemPerf *perf, bool is_metadata);
 };
 

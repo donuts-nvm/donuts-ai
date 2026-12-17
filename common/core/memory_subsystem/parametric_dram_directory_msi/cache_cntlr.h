@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include "write_buffer.h"
 #include "core.h"
 #include "cache.h"
 #include "commit_cntlr.h"
@@ -153,6 +155,7 @@ namespace ParametricDramDirectoryMSI
          Prefetcher* m_prefetcher;
          DramCntlrInterface* m_dram_cntlr;
          ContentionModel* m_dram_outstanding_writebacks;
+         std::unique_ptr<WriteBuffer> m_write_buffer; // nullptr: perf_model/<cache>/write_buffer/mode = ideal
 
          Mshr mshr;
          Mshr metadata_mshr;
@@ -168,6 +171,9 @@ namespace ParametricDramDirectoryMSI
          std::vector<ATD*> m_atds;
 
          std::vector<SetLock> m_setlocks;
+         // Replies whose waiters are being served: the set lock goes from the network thread to each of them and
+         // back, and the state of the block, already granted to them, must not change in between
+         std::atomic<UInt32> m_serving_replies{0};
          UInt32 m_log_blocksize;
          UInt32 m_num_sets;
 
@@ -462,6 +468,19 @@ namespace ParametricDramDirectoryMSI
          SharedCacheBlockInfo* insertCacheBlock(IntPtr address, CacheState::cstate_t cstate, Byte* data_buf, core_id_t requester, ShmemPerfModel::Thread_t thread_num, CacheBlockInfo::block_type_t btype = CacheBlockInfo::block_type_t::DATA);
          std::pair<SubsecondTime, bool> updateCacheBlock(IntPtr address, CacheState::cstate_t cstate, Transition::reason_t reason, Byte* out_buf, ShmemPerfModel::Thread_t thread_num);
          void writeCacheBlock(IntPtr address, UInt32 offset, Byte* data_buf, UInt32 data_length, ShmemPerfModel::Thread_t thread_num);
+      public:
+         // The write buffer of this cache, or nullptr (perf_model/<cache>/write_buffer/mode = ideal)
+         [[nodiscard]] WriteBuffer* getWriteBuffer() const { return m_master->m_write_buffer.get(); }
+         // For a block that leaves the last-level cache for the memory at this time: takes a place in the write
+         // buffer and sends the request that tells when it is free again. Returns what the sender waits, if it
+         // is known; else waiter, or every core with INVALID_CORE_ID, stops when the answer says until when
+         SubsecondTime sendToWriteBuffer(IntPtr address, SubsecondTime now, core_id_t waiter);
+         // The request of sendToWriteBuffer() at the memory, which takes the writes before it at this time
+         static void handleWriteBufferReq(const Byte* data, UInt32 length, SubsecondTime accepted);
+      private:
+         void createWriteBuffer(const String& config_name, const String& name, core_id_t core_id);
+         // Charges the thread for a block that leaves for the next cache
+         void chargeWriteBuffer(ShmemPerfModel::Thread_t thread_num);
          void writeThrough(IntPtr address, UInt32 offset, Byte* data_buf, UInt32 data_length, ShmemPerfModel::Thread_t thread_num);
          void writebackToDram(IntPtr address, Byte* data_buf, CacheBlockInfo::block_type_t block_type);
 
@@ -476,6 +495,7 @@ namespace ParametricDramDirectoryMSI
          void processUpgradeReqToDirectory(IntPtr address, ShmemPerf *perf, ShmemPerfModel::Thread_t thread_num,CacheBlockInfo::block_type_t block_type);
 
          // Process Request from Dram Dir
+         void finishReleases();
          void processExRepFromDramDirectory(core_id_t sender, core_id_t requester, PrL1PrL2DramDirectoryMSI::ShmemMsg* shmem_msg);
          void processShRepFromDramDirectory(core_id_t sender, core_id_t requester, PrL1PrL2DramDirectoryMSI::ShmemMsg* shmem_msg);
          void processUpgradeRepFromDramDirectory(core_id_t sender, core_id_t requester, PrL1PrL2DramDirectoryMSI::ShmemMsg* shmem_msg);

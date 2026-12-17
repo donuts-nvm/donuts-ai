@@ -105,10 +105,10 @@ max_interval_time = 50000000   # 50 ms
 | Chave | Valores | Padrão | Efeito |
 |---|---|---|---|
 | `crash_consistency/mechanism` | `none`, `donuts` | `none` | liga épocas, LRU-R e *commit* |
-| `crash_consistency/donuts/persist/mode` | `burst`, `write_buffer` | `burst` | `burst`: o *commit* envia todos os blocos de uma vez. `write_buffer`: os blocos ficam sujos na LLC e saem em segundo plano (ver abaixo). Exige a fila de escrita e LLC abaixo da L1; não combina com as ondas da LoW |
-| `crash_consistency/donuts/persist/order` | `sequential`, `fullest_first`, `balanced` | `sequential` | ordem de envio, só com `write_buffer` |
-| `crash_consistency/donuts/persist/max_occupancy` | fração em (0, 1] | `0.8` | escritas em voo, como fração de `write_queue/num_entries` (no mínimo 1) |
-| `crash_consistency/donuts/persist_at_cells` | `true`, `false` | `false` | `true`: a época só está persistida quando a última escrita e o ponteiro estão nas células. `false`: quando a memória recebe a última escrita. Exige a fila de escrita |
+| `crash_consistency/donuts/persist/mode` | `burst`, `paced` | `burst` | `burst`: o *commit* envia todos os blocos de uma vez. `paced`: os blocos ficam sujos na LLC e saem em segundo plano (ver abaixo). Exige a fila de escrita e LLC abaixo da L1; não combina com as ondas da LoW |
+| `crash_consistency/donuts/persist/order` | `sequential`, `fullest_first`, `balanced` | `sequential` | ordem de envio, só com `paced` |
+| `crash_consistency/donuts/persist/max_occupancy` | fração em (0, 1] | `0.8` | escritas em voo, como fração do menor entre `write_queue/num_entries` e as entradas do *write buffer* da LLC, se houver (no mínimo 1) |
+| `crash_consistency/donuts/persist_at_cells` | `true`, `false` | `false` | `true`: a época só está persistida quando a última escrita e o ponteiro estão nas células. `false`: quando a fila de escrita aceita a última escrita. Exige a fila de escrita |
 | `perf_model/l3_cache/cache_set_threshold` | fração em (0, 1] | `1.0` | condição A: fração das vias de um conjunto com blocos sujos que encerra a época |
 | `perf_model/l3_cache/cache_threshold` | fração em (0, 1] | `0.75` | condição B: fração dos blocos da LLC sujos que encerra a época |
 | `epoch/max_interval_time` | ns, 0 ou mais | `0` (sem limite) | condição C, por tempo. Não pode ser menor que `clock_skew_minimization/barrier/quantum` |
@@ -118,15 +118,15 @@ max_interval_time = 50000000   # 50 ms
 `epoch/shared_cores` e `epoch/similar_to_level` dividem os núcleos em domínios de épocas. O DONUTS aceita **um só
 domínio**: deixe os dois em 0.
 
-#### Persistência com *write buffer*
+#### Persistência em segundo plano (`paced`)
 
 ```sh
--g --crash_consistency/donuts/persist/mode=write_buffer -g --crash_consistency/donuts/persist/order=balanced
+-g --crash_consistency/donuts/persist/mode=paced -g --crash_consistency/donuts/persist/order=balanced
 ```
 
 - No *commit*, as cópias da L1 e L2 passam a compartilhadas e o bloco fica **pendente**: sujo na LLC, à espera da vez.
-- Há no máximo `max_occupancy` × `num_entries` escritas em voo. A memória confirma cada uma quando ela sai da fila, e a
-  confirmação libera o envio da próxima.
+- Há no máximo `max_occupancy` × entradas escritas em voo. A memória confirma cada uma quando ela sai da fila, e a
+  confirmação libera o envio da próxima, no instante simulado em que ela ocorre.
 - Uma escrita em bloco pendente envia antes o valor antigo.
 - Um bloco pendente pode ser substituído, o que o grava. Ele não conta nos limiares da época nova.
 - Só uma época é persistida por vez. Um *commit* que ainda encontre blocos pendentes da anterior envia todos e para os
@@ -205,6 +205,27 @@ As latências são de DDR5 com células STT-MRAM, copiadas do modelo da tese; as
 | `.../merging` | `true` (`false` em `nvm_banks`) | **tem de ser `false` com *log*** |
 | `.../enqueue_latency` | `0` | ns |
 
+`nvm_banks` usa o mapeamento `xor`: os bits do banco são combinados com bits de *tag* da LLC (a partir do bit 19 do
+endereço, para a L3 de 8 MB e 16 vias do `gainestown`; com outra LLC, ajuste `perf_model/dram/ddr/xor/xor_offset`).
+Sem isso, o bloco lido e o bloco sujo que ele substitui caem no mesmo banco, em linhas diferentes, e cada um fecha a
+linha do outro (Zhang, Zhu e Zhang, MICRO 2000, https://doi.org/10.1109/MICRO.2000.898056).
+
+### 4.7 *Write buffers* e o controlador de escrita
+
+Valem para qualquer sistema, com ou sem DONUTS. Use as mesmas opções na referência e no mecanismo comparado.
+
+| Chave | Valores | Padrão | Efeito |
+|---|---|---|---|
+| `perf_model/<cache>/write_buffer/mode` | `ideal`, `none`, `finite` | `ideal` | blocos que saem da cache (`l1_dcache`, `l2_cache`, `l3_cache`). `ideal`: sem custo, como no Sniper. `none`: quem envia espera o nível de baixo receber. `finite`: só espera com o *buffer* cheio |
+| `perf_model/<cache>/write_buffer/num_entries` | 1 a 65535 | 8, 16, 64 | entradas, com `finite` |
+| `perf_model/dram/write_queue/read_priority` | `none`, `threshold`, `one_write`, `always` | `none` | quanto uma leitura espera pelas escritas: até as que acharam a fila cheia terem vaga; até a fila ficar abaixo do limiar; no máximo até a próxima escrita terminar; nunca |
+| `.../read_priority_threshold` | (0, 1] | `0.8` | limiar de `threshold` e `one_write` |
+| `.../scheduler` | `fifo`, `frfcfs` | `fifo` | `frfcfs`: a escrita só vai à memória quando há um escritor livre, e as de linha aberta vão primeiro. Só com NVM |
+
+Só o tempo é modelado nos *write buffers*: a coerência não muda. `one_write` é uma simplificação deste projeto, e
+`always` é um limite otimista. A fila de escrita também vale para DRAM. O *commit* do DONUTS passa pelo *write buffer*
+da LLC. Estatísticas: `<cache>.write-buffer-writes`, `write-buffer-full`, `write-buffer-wait`.
+
 ## 5. Ligar e desligar cada funcionalidade
 
 | Funcionalidade | Desligar | Ligar |
@@ -218,7 +239,10 @@ As latências são de DDR5 com células STT-MRAM, copiadas do modelo da tese; as
 | Gravação nas células sem custo | `banks/cell_write_latency=0` | `380` |
 | Época persistida nas células | `persist_at_cells=false` | `true` |
 | Regiões de *log* | `log_regions/enabled=false` | `true` |
-| Envio em segundo plano (*write buffer*) | `persist/mode=burst` | `write_buffer` |
+| Envio em segundo plano | `persist/mode=burst` | `paced` |
+| *Write buffer* de uma cache | `write_buffer/mode=ideal` | `none`, `finite` |
+| Prioridade para leituras | `write_queue/read_priority=none` | `threshold`, `one_write`, `always` |
+| Reordenação das escritas | `write_queue/scheduler=fifo` | `frfcfs` |
 | *Commit* por capacidade (B) | `cache_threshold=1` (na prática, a condição A dispara antes) | fração menor |
 | *Commit* por tempo ou instruções (C) | `max_interval_*=0` | valor > 0 |
 
@@ -303,8 +327,8 @@ Os tempos das estatísticas são em **femtossegundos**.
 |---|---|
 | `epoch.commits-<motivo>` | *commits* por motivo: `cache_set_threshold`, `cache_threshold`, `periodic_time`, `periodic_instructions`, `log_space` |
 | `commit.blocks` | blocos gravados pelos *commits* |
-| `commit.blocks-rewritten`, `blocks-released` | `write_buffer`: pendentes enviados antes de uma escrita; gravados pela coerência (substituição ou invalidação), que não entram em `commit.blocks` |
-| `commit.stalls`, `stall-time`, `blocks-forced` | `write_buffer`: *commits* que esperaram a época anterior, o tempo parado e os blocos enviados nessa hora |
+| `commit.blocks-rewritten`, `blocks-released` | `paced`: pendentes enviados antes de uma escrita; gravados pela coerência (substituição ou invalidação), que não entram em `commit.blocks` |
+| `commit.stalls`, `stall-time`, `blocks-forced` | `paced`: *commits* que esperaram a época anterior, o tempo parado e os blocos enviados nessa hora |
 | `commit.total-persist-latency` | soma do tempo entre o *commit* e a persistência |
 | `commit.region-waits`, `region-wait-time` | esperas por região de *log* |
 | `dram.reads`, `dram.writes` | blocos lidos e escritos na NVM |
@@ -318,11 +342,12 @@ Os tempos das estatísticas são em **femtossegundos**.
 
 ## 9. Problemas conhecidos e o que não existe
 
-**Compare a LoW em ondas com cautela.** O defeito que a fazia sair mais rápida que a referência sem *checkpoint* (o modelo
-de bancos não fechava as linhas, e quase nada era gravado nas células) foi corrigido em 17/12/2026. No `519.lbm_r`, com
-a correção e `persist/mode=burst`, a LoW em ondas ficou 104% acima da referência e a LoR, 21%. Quase toda onda é forçada
-por o *buffer* de 32 entradas estar cheio (cerca de 3,6 escritas por onda), o que pode ser um artefato do modelo; isso
-não foi esclarecido. A LoW em ondas não combina com `persist/mode=write_buffer`.
+**Resultados anteriores a 17/12/2026 com `nvm_banks` não valem.** Com o mapeamento `open_page`, a referência gravava uma
+linha inteira da memória para cada bloco, e o `paced` parecia 35% mais rápido que ela no `519.lbm_r`. Com `xor`, essa
+vantagem quase desaparece.
+
+**Compare a LoW em ondas com cautela.** Quase toda onda é forçada pelo *buffer* de 32 entradas cheio, o que pode ser um
+artefato do modelo; os números dela ainda não foram refeitos com `xor`. Ela não combina com `persist/mode=paced`.
 
 Ainda **não existem**: pausa dos núcleos no *commit*, salvamento do contexto, recuperação, *commit* em operações de
 E/S, PiCL, NVOverlay, energia e gravações do *log* nas células.

@@ -13,6 +13,7 @@ NvmPerfModelBanks::NvmPerfModelBanks(const core_id_t core_id, const UInt32 cache
     m_blocked_until(SubsecondTime::Zero())
 {
    LOG_ASSERT_ERROR(getWriteQueue(), "perf_model/nvm/banks needs perf_model/dram/write_queue/enabled = true");
+   getWriteQueue()->setRowOpen([this](const IntPtr address) { return m_device.isRowOpen(address); });
 }
 
 donuts::WaveScheduler&
@@ -38,6 +39,7 @@ NvmPerfModelBanks::getAccessLatency(const SubsecondTime pkt_time, const UInt64 p
 {
    if (!isTimed(requester))
       return SubsecondTime::Zero();
+   const std::lock_guard guard(m_lock);
    m_requester = requester;
 
    auto& queue = *getWriteQueue();
@@ -66,14 +68,22 @@ NvmPerfModelBanks::getAccessLatency(const SubsecondTime pkt_time, const UInt64 p
          m_scheduler->advance(pkt_time);
       latency = queue.write(
          address, pkt_time,
-         [&](const SubsecondTime start) {
+         // By value: with reorder the write starts after this call returns
+         [this, pkt_size, requester, address, access_type, is_metadata](const SubsecondTime start) {
             return m_device.getAccessLatency(start, pkt_size, requester, address, access_type, &m_no_perf, is_metadata);
          },
-         getWriteBarrier());
+         getWriteBarrier(), takeWriteDone());
    }
 
    account(access_type, latency);
    return latency;
+}
+
+SubsecondTime
+NvmPerfModelBanks::acceptWrites(const SubsecondTime now)
+{
+   // m_blocked_until: the writes of the waves do not go through the write queue
+   return std::max(NvmPerfModel::acceptWrites(now), m_blocked_until);
 }
 
 SubsecondTime

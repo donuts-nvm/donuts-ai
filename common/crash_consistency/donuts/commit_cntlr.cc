@@ -1,5 +1,6 @@
 #include "commit_cntlr.h"
 #include "core_pause.h"
+#include "write_buffer.h"
 #include "cache.h"
 #include "cache_cntlr.h"
 #include "config.hpp"
@@ -33,6 +34,7 @@ namespace
 constexpr double DEFAULT_THRESHOLD = 0.75;
 constexpr UInt64 NEVER            = std::numeric_limits<UInt64>::max();
 constexpr IntPtr NOT_PENDING      = std::numeric_limits<IntPtr>::max();
+thread_local UInt32 t_num_releasing = 0;// those of this thread
 
 CacheState::cstate_t
 loadCleanState()
@@ -73,9 +75,9 @@ CommitCntlr::CommitCntlr(ParametricDramDirectoryMSI::CacheCntlr& llc, const Stri
    if (Sim()->getCfg()->getBool("perf_model/nvm/log_regions/enabled"))
       createLogRegions();
    const String mode = Sim()->getCfg()->getString("crash_consistency/donuts/persist/mode");
-   LOG_ASSERT_ERROR(mode == "burst" || mode == "write_buffer",
-                    "Invalid crash_consistency/donuts/persist/mode: '%s' (expected: burst, write_buffer)", mode.c_str());
-   if (mode == "write_buffer")
+   LOG_ASSERT_ERROR(mode == "burst" || mode == "paced",
+                    "Invalid crash_consistency/donuts/persist/mode: '%s' (expected: burst, paced)", mode.c_str());
+   if (mode == "paced")
       createDrain(parameters);
 
    Sim()->getHooksManager()->registerHook<&CommitCntlr::writeBlocks>(HookType::HOOK_EPOCH_END, this, HooksManager::ORDER_ACTION);
@@ -84,6 +86,10 @@ CommitCntlr::CommitCntlr(ParametricDramDirectoryMSI::CacheCntlr& llc, const Stri
 
 CommitCntlr::~CommitCntlr()
 {
+   if (s_paced == this)
+      s_paced = nullptr;
+   if (m_order)
+      Sim()->getHooksManager()->unregisterHook<&CommitCntlr::handlePeriodic>(HookType::HOOK_PERIODIC, this);
    Sim()->getHooksManager()->unregisterHook<&CommitCntlr::writeBlocks>(HookType::HOOK_EPOCH_END, this);
    Sim()->getHooksManager()->unregisterHook<&CommitCntlr::handleTimeout>(HookType::HOOK_EPOCH_TIMEOUT, this);
 }
@@ -158,8 +164,19 @@ void
 CommitCntlr::lockSets()
 {
    // Always in the same order. Whoever waits here holds no set lock, so two commits cannot block each other
-   for (auto& lock: m_llc.m_master->m_setlocks)
-      lock.acquire_exclusive();
+   const auto& serving = m_llc.m_master->m_serving_replies;
+   while (true)
+   {
+      for (auto& lock: m_llc.m_master->m_setlocks)
+         lock.acquire_exclusive();
+      // Between two waiters of a reply, a lock may be free: a block granted to the next one must not be committed
+      // before that one has used it
+      const UInt32 num_serving = serving.load();
+      if (num_serving == 0)
+         return;
+      unlockSets();
+      serving.wait(num_serving);
+   }
 }
 
 void
@@ -222,6 +239,7 @@ CommitCntlr::commit(const CommitRequest& request, const UInt32 first_set, const 
       }
       ++m_num_stalls;
       flushAll(now);
+      LOG_ASSERT_ERROR(!m_draining, "Epoch %" PRIu64 " is still being persisted: a released block is on its way", m_drain_eid);
    }
    const UInt64 eid = m_epoch.getCurrentEID();
 
@@ -267,6 +285,7 @@ CommitCntlr::writeBlocks(UInt64)
             m_pending[getBlockIndex((m_first_set + i) % m_sets.size(), way)] = address;
             set->setPending(way, true);
             ++m_num_pending;
+            ++m_num_pending_stat;
          }
          else
             sendBlock(address, m_time);
@@ -304,6 +323,18 @@ CommitCntlr::sendBlock(const IntPtr address, const SubsecondTime time)
                     address, data, sizeof(data), &m_dummy_shmem_perf, block->getBlockType());
    send(message, m_llc.getHome(address), time);
    ++m_num_blocks;
+
+   // The write takes a place in the write buffer of the last-level cache, as an evicted block does
+   auto* const write_buffer = m_llc.getWriteBuffer();
+   if (!write_buffer)
+      return;
+   if (m_order)// nobody waits; the answer to the write frees the place (handleWriteAck)
+   {
+      const ScopedLock sl(m_llc.getLock());
+      write_buffer->reserve(time, false);
+   }
+   else if (const SubsecondTime wait = m_llc.sendToWriteBuffer(address, time, INVALID_CORE_ID); wait > SubsecondTime::Zero())
+      core_pause::request(time + wait);// the commit does not end before all its blocks left the cache
 }
 
 size_t
@@ -324,17 +355,23 @@ CommitCntlr::createDrain(const ParametricDramDirectoryMSI::CacheParameters& para
                     "Invalid %sorder: '%s' (expected: sequential, fullest_first, balanced)", section.c_str(), order.c_str());
    LOG_ASSERT_ERROR(share > 0 && share <= 1, "Invalid %smax_occupancy: %g (expected: in (0, 1])", section.c_str(), share);
    LOG_ASSERT_ERROR(cfg->getBool("perf_model/dram/write_queue/enabled"),
-                    "%smode = write_buffer needs perf_model/dram/write_queue/enabled = true", section.c_str());
+                    "%smode = paced needs perf_model/dram/write_queue/enabled = true", section.c_str());
    const LogPolicy policy = loadLogPolicy();
    LOG_ASSERT_ERROR((policy != LogPolicy::LOW && policy != LogPolicy::HYBRID) || !cfg->getBool("perf_model/nvm/low/waves"),
-                    "%smode = write_buffer does not support the waves of Logging-on-Write yet (perf_model/nvm/low/waves)",
+                    "%smode = paced does not support the waves of Logging-on-Write yet (perf_model/nvm/low/waves)",
                     section.c_str());
 
    LOG_ASSERT_ERROR(m_llc.m_mem_component != MemComponent::L1_DCACHE,
-                    "%smode = write_buffer needs a last-level cache below the L1", section.c_str());
+                    "%smode = paced needs a last-level cache below the L1", section.c_str());
 
-   const auto entries = static_cast<double>(cfg->getInt("perf_model/dram/write_queue/num_entries"));
-   m_max_in_flight    = std::max(1U, static_cast<UInt32>(share * entries));
+   // The paced writes take places of the write queue of the memory and, if there is one, of the write buffer of the
+   // last-level cache. The share is of the smaller, so both keep places for the other writes
+   const auto* const write_buffer = m_llc.getWriteBuffer();
+   auto entries                   = static_cast<UInt32>(cfg->getInt("perf_model/dram/write_queue/num_entries"));
+   if (write_buffer && write_buffer->getNumEntries() != 0)
+      entries = std::min(entries, write_buffer->getNumEntries());
+   s_paced            = this;
+   m_max_in_flight    = std::max(1U, static_cast<UInt32>(share * static_cast<double>(entries)));
    const UInt32 associativity = parameters.associativity;
    const UInt32 num_sets      = parameters.num_sets;// the cache does not exist yet
    m_order = std::make_unique<PersistOrder>(order == "sequential"      ? PersistPolicy::SEQUENTIAL
@@ -344,11 +381,13 @@ CommitCntlr::createDrain(const ParametricDramDirectoryMSI::CacheParameters& para
    m_pending.assign(static_cast<size_t>(num_sets) * associativity, NOT_PENDING);
 
    const core_id_t core_id = m_llc.m_core_id_master;
+   registerStatsMetric("commit", core_id, "blocks-pending", &m_num_pending_stat);
    registerStatsMetric("commit", core_id, "blocks-forced", &m_num_forced);
    registerStatsMetric("commit", core_id, "blocks-rewritten", &m_num_rewritten);
    registerStatsMetric("commit", core_id, "blocks-released", &m_num_released);
    registerStatsMetric("commit", core_id, "stalls", &m_num_stalls);
    registerStatsMetric("commit", core_id, "stall-time", &m_total_stall_time);
+   Sim()->getHooksManager()->registerHook<&CommitCntlr::handlePeriodic>(HookType::HOOK_PERIODIC, this, HooksManager::ORDER_ACTION);
 }
 
 // All the sets are locked, and writeBlocks() marked the blocks of the epoch
@@ -364,6 +403,8 @@ CommitCntlr::startDrain(const UInt64 eid)
    m_drain_eid       = eid;
    m_drain_committed = m_time;
    m_draining        = true;
+   while (!m_answers.empty() && m_answers.top() <= m_time)
+      takeAnswer();
    while (m_in_flight < m_max_in_flight)
    {
       const auto set = m_order->peek();
@@ -406,18 +447,69 @@ CommitCntlr::clearPending(const size_t index)
    m_pending[index]           = NOT_PENDING;
    m_sets[index / associativity]->setPending(index % associativity, false);
    --m_num_pending;
+   --m_num_pending_stat;
+}
+
+// The answer arrives now, but it is of a later simulated time: only remember it
+void
+CommitCntlr::handleWriteAnswer(const SubsecondTime answered)
+{
+   LOG_ASSERT_ERROR(s_paced, "A write of a commit answered without a commit controller that paces");
+   s_paced->handleWriteAck(answered);
 }
 
 void
-CommitCntlr::handleWriteAck(const SubsecondTime now)
+CommitCntlr::handleWriteAck(const SubsecondTime answered)
 {
+   if (auto* const write_buffer = m_llc.getWriteBuffer())
    {
-      const std::lock_guard guard(m_drain_lock);
-      LOG_ASSERT_ERROR(m_in_flight > 0, "The memory answered a write that was not sent");
-      --m_in_flight;
+      SubsecondTime until;
+      {
+         const ScopedLock sl(m_llc.getLock());
+         until = write_buffer->complete(answered);
+      }
+      // An eviction that found the buffer full, and did not know until when
+      if (until > SubsecondTime::Zero())
+         core_pause::request(until);
    }
 
-   // The set of the block is locked before m_drain_lock, so the choice is confirmed afterwards
+   const std::lock_guard guard(m_drain_lock);
+   m_answers.push(answered);
+   m_next_answer_fs = m_answers.top().getFS();
+}
+
+SubsecondTime
+CommitCntlr::takeAnswer()
+{
+   LOG_ASSERT_ERROR(m_in_flight > 0, "The memory answered a write that was not sent");
+   const SubsecondTime answered = m_answers.top();
+   m_answers.pop();
+   m_next_answer_fs = m_answers.empty() ? UINT64_MAX : m_answers.top().getFS();
+   --m_in_flight;
+   return answered;
+}
+
+void
+CommitCntlr::handlePeriodic(const UInt64 time_fs)
+{
+   while (m_next_answer_fs.load(std::memory_order_relaxed) <= time_fs)
+   {
+      SubsecondTime free_since;
+      {
+         const std::lock_guard guard(m_drain_lock);
+         if (m_answers.empty() || m_answers.top().getFS() > time_fs)
+            return;
+         free_since = std::max(takeAnswer(), m_drain_committed);
+      }
+      // The write leaves when the place was freed, at most one barrier quantum ago
+      fillPlaces(free_since);
+   }
+}
+
+// The set of a block is locked before m_drain_lock, so the choice is confirmed afterwards
+void
+CommitCntlr::fillPlaces(const SubsecondTime now)
+{
    while (true)
    {
       UInt32 set_index;
@@ -451,7 +543,7 @@ void
 CommitCntlr::finishDrain(const SubsecondTime now)
 {
    const std::lock_guard guard(m_drain_lock);
-   if (!m_draining || m_order->size())
+   if (!m_draining || m_order->size() || m_num_releasing)
       return;
    m_draining = false;
    sendPersistReq(m_drain_eid, now, m_drain_committed);
@@ -494,6 +586,16 @@ CommitCntlr::writePending(const IntPtr address, const SubsecondTime now)
    finishDrain(now);
 }
 
+void
+CommitCntlr::endReleases()
+{
+   if (!t_num_releasing)
+      return;
+   const std::lock_guard guard(m_drain_lock);
+   m_num_releasing -= t_num_releasing;
+   t_num_releasing = 0;
+}
+
 // The set of the address is locked. The pending block is leaving the cache or becoming clean by the way of the
 // coherence protocol, which writes it; finishIfDrained() comes after the message
 void
@@ -508,6 +610,8 @@ CommitCntlr::dropPending(const IntPtr address)
    clearPending(*index);
    m_order->take(getSetIndex(address));
    ++m_num_released;
+   ++m_num_releasing;
+   ++t_num_releasing;
 }
 
 // All the sets are locked

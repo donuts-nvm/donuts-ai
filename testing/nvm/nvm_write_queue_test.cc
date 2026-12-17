@@ -79,6 +79,89 @@ void byHand()
    EXPECT(late.read(ns(950)), 0);
 }
 
+// What a read waits, by read_priority. 5 entries, one write of 100 ns at a time, 10 writes at 0: they are done
+// at 100, 200, ... 1000, the last one finds a place at 500, and more than 80% of the queue is more than 4 writes
+void readPriority()
+{
+   const auto fill = [](const ReadPriority priority) {
+      NvmWriteQueue queue({ .num_entries = 5, .parallel_writes = 1, .merging = false, .enqueue_latency = ns(0),
+                            .read_priority = priority, .read_priority_threshold = 0.8 });
+      for (UInt64 i = 0; i < 10; ++i)
+         queue.write(i * 64, ns(0), ns(100));
+      return queue;
+   };
+   auto none = fill(ReadPriority::NONE);// until all the writes have a place
+   EXPECT(none.read(ns(10)), 490);
+   EXPECT(none.read(ns(550)), 0);
+   auto threshold = fill(ReadPriority::THRESHOLD);// until 4 writes are left
+   EXPECT(threshold.read(ns(10)), 590);
+   EXPECT(threshold.read(ns(550)), 50);
+   EXPECT(threshold.read(ns(650)), 0);
+   auto one = fill(ReadPriority::ONE_WRITE);// until the next write is done
+   EXPECT(one.read(ns(10)), 90);
+   EXPECT(one.read(ns(250)), 50);
+   EXPECT(one.read(ns(550)), 50);
+   EXPECT(one.read(ns(650)), 0);
+   EXPECT(one.getStatistics().total_read_delay, 190);
+   auto always = fill(ReadPriority::ALWAYS);
+   EXPECT(always.read(ns(10)), 0);
+   // Without a backlog nobody waits, except above the threshold
+   NvmWriteQueue idle({ .num_entries = 5, .parallel_writes = 1, .merging = false, .enqueue_latency = ns(0),
+                        .read_priority = ReadPriority::THRESHOLD, .read_priority_threshold = 0.8 });
+   for (UInt64 i = 0; i < 4; ++i)
+      idle.write(i * 64, ns(0), ns(100));
+   EXPECT(idle.read(ns(10)), 0);
+   idle.write(256, ns(20), ns(100));
+   EXPECT(idle.read(ns(30)), 70);
+   EXPECT(idle.read(ns(15)), 0);// before the fifth write arrived
+}
+
+// With reorder, a write only goes to the memory when a writer is free for it, and those to an open row go first
+void reorder()
+{
+   NvmWriteQueue queue({ .num_entries = 4, .parallel_writes = 1, .merging = false, .enqueue_latency = ns(0), .reorder = true });
+   IntPtr open_row = 0;// the row of an address is address / 1000
+   queue.setRowOpen([&](const IntPtr address) { return address / 1000 == open_row; });
+   std::vector<IntPtr> issued;
+   std::vector<SubsecondTime> done;
+   const auto write = [&](const IntPtr address, const UInt64 now) {
+      return queue.write(
+         address, ns(now),
+         [&, address](SubsecondTime) {
+            issued.push_back(address);
+            open_row = address / 1000;
+            return ns(100);
+         },
+         SubsecondTime::Zero(), [&](const SubsecondTime completion) { done.push_back(completion); });
+   };
+   EXPECT(write(1000, 0), 0);
+   EXPECT(write(2000, 10), 0);
+   EXPECT(write(1001, 20), 0);
+   EXPECT(queue.read(ns(50)), 0);
+   if (issued != std::vector<IntPtr>{ 1000 })
+      std::exit((std::puts("a write started before a writer was free"), 1));
+   EXPECT(queue.read(ns(150)), 0);// the writer was free at 100: the write to the open row goes first
+   if (issued != std::vector<IntPtr>{ 1000, 1001 })
+      std::exit((std::puts("the write to the open row did not go first"), 1));
+   EXPECT(queue.flush(), 300);
+   if (issued != std::vector<IntPtr>{ 1000, 1001, 2000 } || done != std::vector<SubsecondTime>{ ns(100), ns(200), ns(300) })
+      std::exit((std::puts("wrong order or completions"), 1));
+
+   // Full: 4 writes at 1000, one at a time; the fifth enters when the first is done
+   for (IntPtr address: { 3000, 3001, 3002, 3003 })
+      EXPECT(write(address, 1000), 0);
+   EXPECT(write(3004, 1000), 100);
+   EXPECT(queue.read(ns(1050)), 50);
+   EXPECT(queue.flush(), 1500);
+
+   // THRESHOLD: more than 2 of 4 entries taken make a read wait until 2 are left
+   NvmWriteQueue busy({ .num_entries = 4, .parallel_writes = 1, .merging = false, .enqueue_latency = ns(0),
+                        .read_priority = ReadPriority::THRESHOLD, .read_priority_threshold = 0.5, .reorder = true });
+   for (UInt64 i = 0; i < 4; ++i)
+      busy.write(i * 64, ns(0), ns(100));
+   EXPECT(busy.read(ns(10)), 190);// done at 100 and 200
+}
+
 // In order, without merging: each write waits until fewer than num_entries of the earlier ones are unfinished
 void random(const unsigned seed)
 {
@@ -114,6 +197,8 @@ void random(const unsigned seed)
 int main()
 {
    byHand();
+   readPriority();
+   reorder();
    for (unsigned seed = 0; seed < 2000; ++seed)
       random(seed);
    std::puts("ok");

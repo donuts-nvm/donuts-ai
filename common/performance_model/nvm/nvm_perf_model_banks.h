@@ -24,6 +24,7 @@ public:
    donuts::WaveScheduler& attachLog(donuts::LogRowBuffer& log);
    // The next writes wait for a wave, with their records in this log region; nothing: they are issued at once
    void setWaveRegion(const std::optional<UInt64> region) { m_wave_region = region; }
+   SubsecondTime acceptWrites(SubsecondTime now) override;
    // All the writes of an epoch have arrived: their rows are written to the cells
    void endEpoch(SubsecondTime now);
 

@@ -200,6 +200,7 @@
  * ==============================================================================
  */
 
+#include "core_pause.h"
 #include "cache_cntlr.h"
 #include "debug_config.h"
 #include "log.h"
@@ -438,6 +439,7 @@ namespace ParametricDramDirectoryMSI
 			/* Master cache */
 			m_master = new CacheMasterCntlr(name, core_id, cache_params.outstanding_misses);
 			m_master->m_next_level_mshrs = mem_component == MemComponent::L2_CACHE && cache_params.outstanding_misses > 0;
+			createWriteBuffer(cache_params.configName, name, core_id);// before the commit controller, which asks for it
 			Cache::SetCreator create_set;
 			if (is_last_level_cache && Sim()->getMechanismType() == crash_consistency::MechanismType::DONUTS)
 			{
@@ -623,6 +625,102 @@ namespace ParametricDramDirectoryMSI
 #ifdef ENABLE_TRACK_SHARING_PREVCACHES
 		LOG_ASSERT_ERROR(m_master->m_prev_cache_cntlrs.size() <= MAX_NUM_PREVCACHES, "shared locations vector too small, increase MAX_NUM_PREVCACHES to at least %u", m_master->m_prev_cache_cntlrs.size());
 #endif
+	}
+
+	void
+	CacheCntlr::createWriteBuffer(const String &config_name, const String &name, core_id_t core_id)
+	{
+		const String section = "perf_model/" + config_name + "/write_buffer/";
+		if (!Sim()->getCfg()->hasKey(section + "mode"))
+			return;
+		const String mode = Sim()->getCfg()->getStringArray(section + "mode", core_id);
+		LOG_ASSERT_ERROR(mode == "ideal" || mode == "none" || mode == "finite", "Invalid %smode: '%s' (expected: ideal, none, finite)",
+						 section.c_str(), mode.c_str());
+		if (mode == "ideal")
+			return;
+		SInt64 entries = 0;
+		if (mode == "finite")
+		{
+			entries = Sim()->getCfg()->getIntArray(section + "num_entries", core_id);
+			LOG_ASSERT_ERROR(entries >= 1 && entries <= 65535, "Invalid %snum_entries: %" PRId64 " (expected: 1 to 65535)",
+							 section.c_str(), entries);
+		}
+		m_master->m_write_buffer = std::make_unique<WriteBuffer>(entries);
+		if (isLastLevel())
+			core_pause::initialize(Sim()->getConfig()->getApplicationCores());
+
+		auto &statistics = m_master->m_write_buffer->getStatistics();
+		registerStatsMetric(name, core_id, "write-buffer-writes", &statistics.writes);
+		registerStatsMetric(name, core_id, "write-buffer-full", &statistics.full);
+		registerStatsMetric(name, core_id, "write-buffer-wait", &statistics.total_wait);
+	}
+
+	void
+	CacheCntlr::chargeWriteBuffer(ShmemPerfModel::Thread_t thread_num)
+	{
+		// Before the region of interest the caches take no time, so nothing waits here
+		if (!m_master->m_write_buffer)
+			return;
+		const SubsecondTime service = getMemoryManager()->getCost(m_next_cache_cntlr->m_mem_component, CachePerfModel::ACCESS_CACHE_DATA_AND_TAGS);
+		SubsecondTime wait;
+		{
+			ScopedLock sl(getLock());
+			wait = m_master->m_write_buffer->write(getShmemPerfModel()->getElapsedTime(thread_num), service);
+		}
+		getMemoryManager()->incrElapsedTime(wait, thread_num);
+	}
+
+	namespace
+	{
+		struct WriteBufferMarker
+		{
+			WriteBuffer *buffer;
+			Lock *lock;
+			core_id_t core_id;
+		};
+	}
+
+	SubsecondTime
+	CacheCntlr::sendToWriteBuffer(IntPtr address, SubsecondTime now, core_id_t waiter)
+	{
+		if (!m_master->m_write_buffer || !getMemoryManager()->isEnabled())
+			return SubsecondTime::Zero();
+		SubsecondTime wait;
+		{
+			ScopedLock sl(getLock());
+			wait = m_master->m_write_buffer->reserve(now);
+		}
+
+		WriteBufferMarker marker{m_master->m_write_buffer.get(), &getLock(), waiter};
+		PrL1PrL2DramDirectoryMSI::ShmemMsg message(PrL1PrL2DramDirectoryMSI::ShmemMsg::WRITE_BUFFER_REQ,
+													MemComponent::LAST_LEVEL_CACHE, MemComponent::TAG_DIR, m_core_id_master,
+													address, reinterpret_cast<Byte *>(&marker), sizeof(marker),
+													&m_dummy_shmem_perf, CacheBlockInfo::DATA);
+		const std::unique_ptr<Byte[]> buffer(message.makeMsgBuf());
+		// After the write, which the sender has just sent
+		NetPacket packet(now + wait, SHARED_MEM_1, m_core_id_master, getHome(address), message.getMsgLen(), buffer.get());
+		Sim()->getCoreManager()->getCoreFromID(m_core_id_master)->getNetwork()->netSend(packet);
+		return wait;
+	}
+
+	void
+	CacheCntlr::handleWriteBufferReq(const Byte *data, UInt32 length, SubsecondTime accepted)
+	{
+		WriteBufferMarker marker;
+		LOG_ASSERT_ERROR(length == sizeof(marker), "Invalid WRITE_BUFFER_REQ: %u bytes", length);
+		memcpy(&marker, data, sizeof(marker));
+		SubsecondTime until;
+		{
+			ScopedLock sl(*marker.lock);
+			until = marker.buffer->complete(accepted);
+		}
+		// The buffer was full when this write left the cache, and the sender did not know until when
+		if (until == SubsecondTime::Zero())
+			return;
+		if (marker.core_id == INVALID_CORE_ID)
+			core_pause::request(until);
+		else
+			core_pause::request(marker.core_id, until);
 	}
 
 	void
@@ -2255,7 +2353,10 @@ namespace ParametricDramDirectoryMSI
 			{
 				/* Send dirty block to next level cache. Probably we have an evict/victim buffer to do that when we're idle, so ignore timing */
 				if (evict_dirty)
+				{
 					m_next_cache_cntlr->writeCacheBlock(evict_address, 0, evict_buf, getCacheBlockSize(), thread_num);
+					chargeWriteBuffer(thread_num);
+				}
 				m_next_cache_cntlr->notifyPrevLevelEvict(m_core_id_master, m_mem_component, evict_address);
 			}
 			else if (m_master->m_dram_cntlr)
@@ -2282,6 +2383,8 @@ namespace ParametricDramDirectoryMSI
 												evict_buf, getCacheBlockSize(),
 												HitWhere::UNKNOWN, &m_dummy_shmem_perf, thread_num, evict_block_info.getBlockType(),
 												!evict_dirty /* clean: memory already holds the data */);
+					if (evict_dirty)
+						getMemoryManager()->incrElapsedTime(sendToWriteBuffer(evict_address, getShmemPerfModel()->getElapsedTime(thread_num), m_core_id), thread_num);
 				}
 				else
 				{
@@ -2673,6 +2776,14 @@ namespace ParametricDramDirectoryMSI
 
 		if ((shmem_msg_type == PrL1PrL2DramDirectoryMSI::ShmemMsg::EX_REP) || (shmem_msg_type == PrL1PrL2DramDirectoryMSI::ShmemMsg::SH_REP) || (shmem_msg_type == PrL1PrL2DramDirectoryMSI::ShmemMsg::UPGRADE_REP))
 		{
+			// Until all are served, a commit cannot take the set lock and change the block (CommitCntlr::lockSets)
+			struct Serving
+			{
+				explicit Serving(std::atomic<UInt32> &count) : count(count) { ++count; }
+				~Serving() { --count; count.notify_all(); }
+				std::atomic<UInt32> &count;
+			} serving{m_master->m_serving_replies};
+
 			getLock().acquire(); // Keep lock when handling m_directory_waiters
 			while (!m_master->m_directory_waiters.empty(address))
 			{
@@ -2689,6 +2800,7 @@ namespace ParametricDramDirectoryMSI
 					// so use their ShmemPerf* rather than ours
 					processUpgradeReqToDirectory(address, request->cache_cntlr->m_shmem_perf, ShmemPerfModel::_SIM_THREAD, request->block_type);
 
+					finishReleases();
 					releaseStackLock(address);
 					return;
 				}
@@ -2740,11 +2852,18 @@ namespace ParametricDramDirectoryMSI
 			MYLOG("woke up all");
 		}
 
+		// An eviction or an invalidation may have taken the last pending block
+		finishReleases();
+
 		releaseStackLock(address);
 
 		MYLOG("done");
+	}
 
-		// An eviction or an invalidation may have taken the last pending block
+	// After the messages of this thread, with the set of the address still locked
+	void
+	CacheCntlr::finishReleases()
+	{
 		if (m_master->m_commit_cntlr)
 			m_master->m_commit_cntlr->finishIfDrained(getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD));
 	}

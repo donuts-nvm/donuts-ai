@@ -37,6 +37,7 @@
 #include "cache_cntlr.h"
 #include "config.hpp"
 #include "core_manager.h"
+#include "core.h"
 #include "dram_cntlr.h"
 #include "dram_directory_cntlr.h"
 #include "epoch_manager.h"
@@ -98,6 +99,8 @@ UInt64 access(const core_id_t core, const Core::mem_op_t type, const IntPtr addr
    const IntPtr block = address & ~static_cast<IntPtr>(BLOCK_SIZE - 1);
    cache(core, MemComponent::L1_DCACHE).processMemOpFromCore(0, Core::NONE, type, block, address - block, reinterpret_cast<Byte*>(&value),
                                                              sizeof(value), true, true, CacheBlockInfo::DATA, now);
+   if (llc().m_master->m_commit_cntlr->m_order)
+      llc().m_master->m_commit_cntlr->handlePeriodic(now.getFS());
    return value;
 }
 void write(const core_id_t core, const IntPtr address, const UInt64 value) { access(core, Core::WRITE, address, value); }
@@ -157,7 +160,7 @@ UInt32 checkCounters()
 }
 
 donuts::CommitCntlr& committer() { return *llc().m_master->m_commit_cntlr; }
-// With persist/mode = write_buffer, the blocks of a committed epoch that are still to be written; else zero
+// With persist/mode = paced, the blocks of a committed epoch that are still to be written; else zero
 UInt32 numPending() { return committer().m_num_pending; }
 
 // What has to hold in every commit
@@ -286,6 +289,8 @@ void waitPersisted()
    while (observer.persisted + 1 != epoch().getCurrentEID())
    {
       CHECK(std::chrono::steady_clock::now() < limit, "epoch {} of {} persisted", observer.persisted.load(), epoch().getCurrentEID());
+      if (committer().m_order)
+         Sim()->getHooksManager()->callHooks(HookType::HOOK_PERIODIC, SubsecondTime::MaxTime().getFS());// time goes by while nothing runs
       std::this_thread::yield();
    }
    CHECK(epoch().getPersistedEID() == observer.persisted, "{}", epoch().getPersistedEID());
@@ -416,6 +421,45 @@ bool isLocked(SetLock& set_lock)
       return true;
    pthread_mutex_unlock(mutex);
    return false;
+}
+
+// With persist/mode = paced, a write only follows another when the simulated time of the answer of the
+// memory has come: without accesses and with the clock stopped, no more than the writes in flight may leave
+void testPacing()
+{
+   constexpr UInt32 BLOCKS = 8, IN_FLIGHT = 3;// 0.8 of the 4 entries of the queue, rounded down
+   for (UInt32 set = 0; set < BLOCKS; ++set)
+      write(0, inSet(set, 0), set + 1);
+   const UInt64 writes = stat("dram", "writes");
+   commit();
+   // The messages go on their own: give the answers time to arrive and to send more, if they would
+   std::this_thread::sleep_for(std::chrono::seconds(2));
+   CHECK(stat("dram", "writes") == writes + IN_FLIGHT, "{} writes with the clock stopped, expected {}", stat("dram", "writes") - writes, IN_FLIGHT);
+   waitPersisted();
+   CHECK(stat("dram", "writes") == writes + BLOCKS, "{} writes", stat("dram", "writes") - writes);
+}
+
+// A commit that finds the previous epoch being written stalls the cores until the memory has it. The write queue
+// takes one block at a time and has 4 entries, so the memory only has all the blocks when the fifth of the last
+// ones finds a place: at least (BLOCKS - 4) writes after the first of them
+void testStall()
+{
+   constexpr UInt32 BLOCKS = 40, ENTRIES = 4;
+   const SubsecondTime write_latency = SubsecondTime::NS(Sim()->getCfg()->getInt("perf_model/pcm/write_latency"));
+   // Without this the memory takes no time, as before the region of interest
+   for (UInt32 core = 0; core < numCores(); ++core)
+      Sim()->getCoreManager()->getCoreFromID(core)->enablePerformanceModels();
+   for (UInt32 set = 0; set < BLOCKS; ++set)
+      write(0, inSet(set, 0), set + 1);
+   commit();
+   CHECK(numPending() > 0, "nothing is pending");
+   write(0, inSet(0, 1), 7);
+   commit();
+   CHECK(stat("commit", "stalls") == 1, "{} stalls", stat("commit", "stalls"));
+   waitPersisted();
+   const UInt64 minimum = (BLOCKS - ENTRIES - 1) * write_latency.getFS(), stalled = stat("commit", "stall-time");
+   fprintf(out, "INFO stalled %lu ns, expected at least %lu ns\n", stalled / 1000000, minimum / 1000000);
+   CHECK(stalled >= minimum, "stalled {} fs, expected at least {}", stalled, minimum);
 }
 
 void testLocks()
@@ -837,7 +881,7 @@ void testPayload()
 void run(UInt64)
 {
    const std::map<std::string, std::function<void()>> cases{
-      { "states", testStates }, { "two-cores", testTwoCores }, { "threshold", testThreshold }, { "order", testOrder }, { "locks", testLocks }, { "stress", [] { testStress(false); } },
+      { "states", testStates }, { "two-cores", testTwoCores }, { "threshold", testThreshold }, { "order", testOrder }, { "locks", testLocks }, { "pacing", testPacing }, { "stall", testStall }, { "stress", [] { testStress(false); } },
       { "stress-timeouts", [] { testStress(true); } },
       { "stress-cache", [] { testStress(true, "cache_threshold"); } }, { "cache-threshold", testCacheThreshold }, { "both-thresholds", testBothThresholds }, { "counters", testCounters },
       { "foreign-commit", testForeignCommit }, { "payload", testPayload }, { "log", testLog }, { "predictor", testPredictor }, { "rows", testRows }

@@ -1,6 +1,7 @@
 #ifndef __DRAM_CNTLR_INTERFACE_H
 #define __DRAM_CNTLR_INTERFACE_H
 
+#include <functional>
 #include "fixed_types.h"
 #include "subsecond_time.h"
 #include "hit_where.h"
@@ -51,6 +52,11 @@ class DramCntlrInterface
       virtual void handleLogCheckpointReq(IntPtr strategies, core_id_t requester, SubsecondTime now);
       // All the writes of an epoch arrived. Returns when it is persisted
       virtual SubsecondTime finishEpoch(const SubsecondTime now) { return now; }
+      // When the memory has a place for every write received until now
+      virtual SubsecondTime getWriteAcceptance(const SubsecondTime now) { return now; }
+      // The next write calls done when its completion is known, later than the write. False if it is known at
+      // once, from getWriteCompletion()
+      virtual bool notifyNextWrite(std::function<void(SubsecondTime)>) { return false; }
       // When the block of the last write leaves the write queue
       virtual SubsecondTime getWriteCompletion(const SubsecondTime now) { return now; }
 };

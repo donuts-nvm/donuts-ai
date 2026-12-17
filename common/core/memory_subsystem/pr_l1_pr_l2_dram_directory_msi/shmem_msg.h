@@ -43,6 +43,7 @@ namespace PrL1PrL2DramDirectoryMSI
             COMMIT_ACK_REP,// DRAM > tag directory > cache
             // Cache > tag directory > DRAM
             PERSIST_REQ,   // follows the last write of the epoch on each path
+            WRITE_BUFFER_REQ,// follows a write of the write buffer of the last-level cache, on the same path
             // Cache > tag directory > DRAM, the log of DONUTS (donuts::LogNvmCntlr)
             LOG_REQ,             // the memory records the value of a block, which it does not send
             LOG_CHECKPOINT_REQ,  // CKP: goes ahead of the writes of a commit and closes the log row buffer

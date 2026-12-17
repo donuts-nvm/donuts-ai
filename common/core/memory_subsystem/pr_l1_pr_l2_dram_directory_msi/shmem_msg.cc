@@ -105,6 +105,7 @@ namespace PrL1PrL2DramDirectoryMSI
          case DRAM_READ_REQ:
          case COMMIT_ACK_REP:
          case PERSIST_REQ:    // the number of the epoch in place of the address
+         case WRITE_BUFFER_REQ:
          case LOG_REQ:
          case LOG_CHECKPOINT_REQ:
             // msg_type + address

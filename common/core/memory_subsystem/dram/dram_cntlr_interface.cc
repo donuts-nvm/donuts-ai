@@ -1,3 +1,4 @@
+#include "cache_cntlr.h"
 #include "dram_cntlr_interface.h"
 #include "commit_cntlr.h"
 #include "memory_manager.h"
@@ -56,11 +57,21 @@ void DramCntlrInterface::handleMsgFromTagDirectory(core_id_t sender, PrL1PrL2Dra
          break;
       }
 
+      case PrL1PrL2DramDirectoryMSI::ShmemMsg::WRITE_BUFFER_REQ:
+      {
+         ParametricDramDirectoryMSI::CacheCntlr::handleWriteBufferReq(shmem_msg->getDataBuf(), shmem_msg->getDataLength(),
+                                                                     getWriteAcceptance(msg_time));
+         break;
+      }
+
       case PrL1PrL2DramDirectoryMSI::ShmemMsg::COMMIT_ACK_REQ:
       {
          const IntPtr address = shmem_msg->getAddress();
+         const bool later     = notifyNextWrite(&donuts::CommitCntlr::handleWriteAnswer);
          putDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(), msg_time,
                        CacheBlockInfo::isMetadataBlockType(shmem_msg->getBlockType()));
+         if (later)// the queue tells the commit controller when the write is scheduled
+            break;
          getShmemPerfModel()->setElapsedTime(ShmemPerfModel::_SIM_THREAD, getWriteCompletion(msg_time));
          getMemoryManager()->sendMsg(PrL1PrL2DramDirectoryMSI::ShmemMsg::COMMIT_ACK_REP,
                MemComponent::DRAM, MemComponent::TAG_DIR,

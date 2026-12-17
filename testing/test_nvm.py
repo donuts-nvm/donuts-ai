@@ -260,6 +260,50 @@ def case_queue_never_full(run: Runner) -> None:
     check_same({k: v for k, v in posted.items() if k not in ours}, queued)
 
 
+def case_queue_dram(run: Runner) -> None:
+    """The write queue also limits the writes of a DRAM."""
+    def queued(entries: int) -> Stats:
+        return run.stats(dram(2000), QUEUE, {'perf_model/dram/write_queue/num_entries': entries,
+                                             'perf_model/dram/write_queue/parallel_writes': 1})
+    endless, short = queued(65535), queued(2)
+    check(endless['dram-write-queue.writes[0]'] == dram_stat(endless, 'writes') >= MIN_ACCESSES, 'writes missed the queue')
+    check(endless['dram-write-queue.full[0]'] == 0 < short['dram-write-queue.full[0]'], 'the short queue never filled up')
+    check(elapsed(endless) < elapsed(short), f'elapsed times {elapsed(endless)} and {elapsed(short)} fs')
+
+
+def write_buffers(level: str, mode: str, entries: int = 1) -> Options:
+    return {f'perf_model/{level}/write_buffer/mode': mode, f'perf_model/{level}/write_buffer/num_entries': entries}
+
+
+def case_write_buffer(level: str) -> Callable[[Runner], None]:
+    """Without a write buffer the sender waits for each block that leaves; an endless one costs nothing."""
+    def case(run: Runner) -> None:
+        slow = nvm(50, 2000)
+        ideal, endless, one, none = (run.stats(slow, QUEUE, write_buffers(level, mode, entries)) for mode, entries in
+                                     (('ideal', 1), ('finite', 65535), ('finite', 1), ('none', 1)))
+        name = {'l1_dcache': 'L1-D', 'l2_cache': 'L2', 'l3_cache': 'L3'}[level]
+        writes = f'{name}.write-buffer-writes[0]'
+        check(writes not in ideal, 'statistics of a write buffer that is not there')
+        check(endless[writes] == one[writes] == none[writes] > 100, f'{endless[writes]}, {one[writes]}, {none[writes]} writes')
+        check(endless[f'{name}.write-buffer-full[0]'] == 0, 'an endless buffer filled up')
+        times = [elapsed(stats) for stats in (ideal, endless, one, none)]
+        check(times[0] == times[1], f'an endless buffer changed the elapsed time: {times} fs')
+        check(times[1] <= times[2] <= times[3] and times[1] < times[3], f'elapsed times {times} fs')
+    return case
+
+
+def case_write_scheduler(run: Runner) -> None:
+    """Writes to open rows first: the same accesses, and no more writes to the cells than in order of arrival."""
+    def banks(scheduler: str) -> Stats:
+        return run.read(*run.simulate([f'--traces={run.trace}'], ('memory_organizations/nvm', 'nvm_banks'),
+                                      (BASE, {'perf_model/dram/write_queue/scheduler': scheduler}))[:])
+    fifo, frfcfs = banks('fifo'), banks('frfcfs')
+    cells = 'dram-banks.cell-writes[0]'
+    check(dram_stat(fifo, 'writes') == dram_stat(frfcfs, 'writes') >= MIN_ACCESSES, 'the number of writes changed')
+    check(0 < frfcfs[cells] <= fifo[cells], f'{frfcfs[cells]} writes to the cells with frfcfs, {fifo[cells]} with fifo')
+    check(banks('frfcfs')[cells] == frfcfs[cells], 'not deterministic')
+
+
 def case_queue_full(run: Runner) -> None:
     """A finite queue makes the execution pay for slow writes."""
     runs = [run.stats(QUEUE, nvm(50, write)) for write in (50, 500, 5000)]
@@ -424,11 +468,19 @@ CASES: dict[str, Callable[[Runner], None]] = {
                                             'perf_model/baseline_allocator/threshold_for_promotion': 0.5}),
     'error-hybrid-numa': hybrid_error('cannot be combined', {'perf_model/dram/numa/enabled': 'true',
                                                              'perf_model/dram/numa/num_nodes': 2}),
-    'error-write-queue-dram': error_case('perf_model/dram/write_queue needs an NVM', QUEUE),
+    'write-queue-dram': case_queue_dram,
+    'write-scheduler': case_write_scheduler,
+    'error-write-scheduler': error_case("Invalid perf_model/dram/write_queue/scheduler: 'random'", QUEUE, nvm(10, 10),
+                                        {'perf_model/dram/write_queue/scheduler': 'random'}),
+    **{f'write-buffer-{level}': case_write_buffer(level) for level in ('l1_dcache', 'l2_cache', 'l3_cache')},
+    'error-write-buffer-mode': error_case("Invalid perf_model/l2_cache/write_buffer/mode: 'on'",
+                                          {'perf_model/l2_cache/write_buffer/mode': 'on'}),
     'error-write-queue-entries': error_case('Invalid perf_model/dram/write_queue/num_entries: 0', QUEUE, nvm(10, 10),
                                             {'perf_model/dram/write_queue/num_entries': 0}),
     'error-write-queue-parallel': error_case('Invalid perf_model/dram/write_queue/parallel_writes: 0', QUEUE, nvm(10, 10),
                                              {'perf_model/dram/write_queue/parallel_writes': 0}),
+    'error-write-queue-priority': error_case("Invalid perf_model/dram/write_queue/read_priority: 'reads'", QUEUE, nvm(10, 10),
+                                             {'perf_model/dram/write_queue/read_priority': 'reads'}),
     'error-technology': error_case(f"Invalid {TECHNOLOGY}: 'flash'", {TECHNOLOGY: 'flash'}),
     'error-technology-case': error_case(f"Invalid {TECHNOLOGY}: 'NVM'", {TECHNOLOGY: 'NVM'}),
     'error-technology-empty': error_case(f"Invalid {TECHNOLOGY}: ''", {TECHNOLOGY: ''}),

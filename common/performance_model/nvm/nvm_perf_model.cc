@@ -1,3 +1,4 @@
+#include "hooks_manager.h"
 #include "nvm_perf_model.h"
 #include "nvm_perf_model_banks.h"
 #include "config.h"
@@ -50,18 +51,48 @@ loadCount(const String& key)
    return static_cast<UInt32>(value);
 }
 
+bool
+loadReorder()
+{
+   const String key = "perf_model/dram/write_queue/scheduler", value = Sim()->getCfg()->getString(key);
+   LOG_ASSERT_ERROR(value == "fifo" || value == "frfcfs", "Invalid %s: '%s' (expected: fifo, frfcfs)", key.c_str(), value.c_str());
+   return value == "frfcfs";
+}
+
+ReadPriority
+loadReadPriority(const String& key)
+{
+   const String value = Sim()->getCfg()->getString(key);
+   if (value == "none")
+      return ReadPriority::NONE;
+   if (value == "threshold")
+      return ReadPriority::THRESHOLD;
+   if (value == "one_write")
+      return ReadPriority::ONE_WRITE;
+   LOG_ASSERT_ERROR(value == "always", "Invalid %s: '%s' (expected: none, threshold, one_write, always)", key.c_str(),
+                    value.c_str());
+   return ReadPriority::ALWAYS;
+}
+}
+
 std::optional<NvmWriteQueue>
-loadWriteQueue()
+NvmPerfModel::loadWriteQueue()
 {
    const String section = "perf_model/dram/write_queue/";
    if (!Sim()->getCfg()->getBool(section + "enabled"))
       return std::nullopt;
 
-   return NvmWriteQueue({ .num_entries     = loadCount(section + "num_entries"),
-                          .parallel_writes = loadCount(section + "parallel_writes"),
-                          .merging         = Sim()->getCfg()->getBool(section + "merging"),
-                          .enqueue_latency = loadLatency("dram/write_queue", "enqueue_latency") });
-}
+   const double threshold = Sim()->getCfg()->getFloat(section + "read_priority_threshold");
+   LOG_ASSERT_ERROR(threshold > 0 && threshold <= 1, "Invalid %sread_priority_threshold: %g (expected: in (0, 1])",
+                    section.c_str(), threshold);
+
+   return NvmWriteQueue({ .num_entries             = loadCount(section + "num_entries"),
+                          .parallel_writes         = loadCount(section + "parallel_writes"),
+                          .merging                 = Sim()->getCfg()->getBool(section + "merging"),
+                          .enqueue_latency         = loadLatency("dram/write_queue", "enqueue_latency"),
+                          .read_priority           = loadReadPriority(section + "read_priority"),
+                          .read_priority_threshold = threshold,
+                          .reorder                 = loadReorder() });
 }
 
 std::optional<String>
@@ -110,6 +141,7 @@ NvmPerfModel::NvmPerfModel(const core_id_t core_id, const UInt32 cache_block_siz
     m_write_cost(loadLatency(technology, "write_latency")),
     m_write_queue(loadWriteQueue()),
     m_persist_at_cells(Sim()->getCfg()->getBool("crash_consistency/donuts/persist_at_cells")),
+    m_reorder(m_write_queue && loadReorder()),
     m_total_access_latency(SubsecondTime::Zero()),
     m_total_read_access_latency(SubsecondTime::Zero()),
     m_total_write_access_latency(SubsecondTime::Zero())
@@ -117,6 +149,10 @@ NvmPerfModel::NvmPerfModel(const core_id_t core_id, const UInt32 cache_block_siz
    LOG_ASSERT_ERROR(!m_persist_at_cells || m_write_queue,
                     "crash_consistency/donuts/persist_at_cells needs perf_model/dram/write_queue/enabled = true: "
                     "without it nothing knows when a write ends");
+
+   // Without accesses, the writes held back would stay so
+   if (m_reorder)
+      Sim()->getHooksManager()->registerHook<&NvmPerfModel::handlePeriodic>(HookType::HOOK_PERIODIC, this, HooksManager::ORDER_ACTION);
 
    registerStatsMetric(name, core_id, "total-access-latency", &m_total_access_latency);
    registerStatsMetric(name, core_id, "total-read-access-latency", &m_total_read_access_latency);
@@ -132,6 +168,36 @@ NvmPerfModel::NvmPerfModel(const core_id_t core_id, const UInt32 cache_block_siz
       registerStatsMetric(queue_name, core_id, "total-write-delay", &statistics.total_write_delay);
       registerStatsMetric(queue_name, core_id, "total-read-delay", &statistics.total_read_delay);
    }
+}
+
+NvmPerfModel::~NvmPerfModel()
+{
+   if (m_reorder)
+      Sim()->getHooksManager()->unregisterHook<&NvmPerfModel::handlePeriodic>(HookType::HOOK_PERIODIC, this);
+}
+
+void
+NvmPerfModel::handlePeriodic(const UInt64 time_fs)
+{
+   advance(SubsecondTime::FS(time_fs));
+}
+
+void
+NvmPerfModel::advance(const SubsecondTime now)
+{
+   const std::lock_guard guard(m_lock);
+   if (m_write_queue && m_enabled)
+      m_write_queue->advance(now);
+}
+
+bool
+NvmPerfModel::notifyNextWrite(NvmWriteQueue::Done done)
+{
+   const std::lock_guard guard(m_lock);
+   if (!m_reorder || !m_enabled)
+      return false;
+   m_write_done = std::move(done);
+   return true;
 }
 
 QueueModel*
@@ -151,6 +217,7 @@ NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_si
 {
    if (!isTimed(requester))
       return SubsecondTime::Zero();
+   const std::lock_guard guard(m_lock);
 
    const SubsecondTime processing_time = m_bandwidth.getRoundedLatency(8 * pkt_size);// bytes to bits
    SubsecondTime access_cost           = computeAccessCost(access_type);
@@ -163,7 +230,8 @@ NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_si
    else if (m_write_queue)
    {
       // The sender waits until the queue accepts the write, and not until the cells hold it
-      write_queue_delay = m_write_queue->write(address, pkt_time, access_cost, m_write_barrier);
+      write_queue_delay = m_write_queue->write(address, pkt_time, [=](SubsecondTime) { return access_cost; },
+                                               m_write_barrier, takeWriteDone());
       access_cost       = SubsecondTime::Zero();
    }
 
@@ -183,15 +251,24 @@ NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_si
 SubsecondTime
 NvmPerfModel::persist(const SubsecondTime now)
 {
-   if (!m_persist_at_cells || !m_enabled)
+   if (!m_enabled)
       return now;
+   const std::lock_guard guard(m_lock);
+   if (!m_persist_at_cells)
+      return acceptWrites(now);
    return writePointer(now, drainWrites(now));
+}
+
+SubsecondTime
+NvmPerfModel::acceptWrites(const SubsecondTime now)
+{
+   return m_write_queue ? std::max(now, m_write_queue->getLastAcceptance()) : now;
 }
 
 SubsecondTime
 NvmPerfModel::drainWrites(const SubsecondTime now)
 {
-   return std::max(now, m_write_queue->getCompletion());
+   return std::max(now, m_write_queue->flush());
 }
 
 SubsecondTime
@@ -201,7 +278,7 @@ NvmPerfModel::writePointer(const SubsecondTime now, const SubsecondTime start)
    constexpr IntPtr POINTER = ~static_cast<IntPtr>(0);
    const SubsecondTime delay = m_write_queue->write(POINTER, now, m_write_cost, start);
    account(DramCntlrInterface::WRITE, delay);
-   return m_write_queue->getCompletion();
+   return m_write_queue->flush();
 }
 
 bool

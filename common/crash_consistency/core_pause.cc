@@ -10,23 +10,34 @@ namespace
 {
 // Femtoseconds, by core; 0: nothing to wait for
 std::vector<std::atomic<UInt64>> pauses;
+
+void
+extend(std::atomic<UInt64>& pause, const UInt64 time)
+{
+   UInt64 current = pause.load();
+   while (current < time && !pause.compare_exchange_weak(current, time)) {}
+}
 }
 
 void
 core_pause::initialize(const UInt32 num_cores)
 {
-   pauses = std::vector<std::atomic<UInt64>>(num_cores);
+   if (pauses.size() != num_cores)
+      pauses = std::vector<std::atomic<UInt64>>(num_cores);
 }
 
 void
 core_pause::request(const SubsecondTime until)
 {
-   const UInt64 time = until.getFS();
    for (auto& pause: pauses)
-   {
-      UInt64 current = pause.load();
-      while (current < time && !pause.compare_exchange_weak(current, time)) {}
-   }
+      extend(pause, until.getFS());
+}
+
+void
+core_pause::request(const core_id_t core_id, const SubsecondTime until)
+{
+   if (const auto id = static_cast<size_t>(core_id); id < pauses.size())
+      extend(pauses[id], until.getFS());
 }
 
 void
