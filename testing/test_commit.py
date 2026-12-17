@@ -42,6 +42,11 @@ EPOCH_INSTRUCTIONS = 50000
 Options = dict[str, object]
 Stats = dict[str, int]
 
+PERSIST = 'crash_consistency/donuts/persist/'
+ORDERS = ('sequential', 'fullest_first', 'balanced')
+# A short queue, so that the commits find blocks of the previous epoch still in the cache
+DRAIN: Options = {PERSIST + 'mode': 'write_buffer', 'perf_model/dram/write_queue/num_entries': 4}
+
 DONUTS: Options = {'crash_consistency/mechanism': 'donuts'}
 SMALL: Options = {'perf_model/l1_dcache/cache_size': 4, 'perf_model/l2_cache/cache_size': 8,
                   'perf_model/l3_cache/cache_size': 64, 'perf_model/dram/controllers_interleaving': 4}
@@ -100,10 +105,10 @@ class Runner:
             raise CheckFailed(f'timed out after {TIMEOUT_S}s') from None
         return proc.returncode, proc.stdout, out
 
-    def stats(self, workload: list[str], *options: Options, cores: int = 1) -> Stats:
+    def stats(self, workload: list[str], *options: Options, cores: int = 1, config: str = '') -> Stats:
         """The sum of each statistic over the cores, for the whole simulation."""
-        code, output, out = self.simulate(workload, *options, cores=cores)
-        check(code == 0, f'exit code {code}:\n{output[-3000:]}')
+        code, output, out = self.simulate(workload, *options, cores=cores, config=config)
+        check(code == 0, f'exit code {code}:\n{output}')
         with contextlib.closing(sqlite3.connect(next(out.rglob('sim.stats.sqlite3')))) as db:
             names = dict.fromkeys((name for name, in db.execute("SELECT objectname || '.' || metricname FROM names")), 0)
             return names | dict(db.execute("""
@@ -111,15 +116,15 @@ class Runner:
                 FROM `values` v JOIN names n USING (nameid) JOIN prefixes p USING (prefixid)
                 WHERE p.prefixname = 'stop' GROUP BY nameid"""))
 
-    def replay(self, *options: Options) -> Stats:
-        return self.stats(self.workload, SMALL, {'perf_model/l3_cache/cache_size': 16}, *options)
+    def replay(self, *options: Options, config: str = '') -> Stats:
+        return self.stats(self.workload, SMALL, {'perf_model/l3_cache/cache_size': 16}, *options, config=config)
 
 
-def harness(name: str, protocol: str, cores: int, *options: Options) -> Callable[[Runner], None]:
+def harness(name: str, protocol: str, cores: int, *options: Options, config: str = '') -> Callable[[Runner], None]:
     def case(run: Runner) -> None:
         log = run.workdir / f'harness{run.runs}.log'
         code, output, _ = run.simulate(run.workload, DONUTS, SMALL, SETS, VALUES, {'caching_protocol/variant': protocol},
-                                       *options, cores=cores, build=run.harness,
+                                       *options, cores=cores, config=config, build=run.harness,
                                        env={'COMMIT_LOG': str(log), 'COMMIT_CASE': name})
         lines = log.read_text().splitlines() if log.exists() else []
         check(bool(lines) and lines[-1] == 'PASS', '\n'.join(lines) or f'exit code {code}:\n{output[-3000:]}')
@@ -136,8 +141,10 @@ def check_commits(stats: Stats, *reasons: str) -> None:
     commits = sum(value for name, value in stats.items() if name.startswith('epoch.commits-'))
     expected = sum(stats[f'epoch.commits-{reason}'] for reason in reasons)
     check(commits == expected, f'{commits} commits, {expected} for the expected reasons')
-    check(stats['dram.writes'] == blocks, f'{stats["dram.writes"]} writes to the NVM, {blocks} blocks committed')
-    check(stats['L3.evict-M'] == 0, f'{stats["L3.evict-M"]} modified blocks evicted in the middle of an epoch')
+    # With the write buffer, a block of a committed epoch may be evicted before its turn, which writes it
+    released = stats.get('commit.blocks-released', 0)
+    check(stats['dram.writes'] == blocks + released, f'{stats["dram.writes"]} writes to the NVM, {blocks} blocks committed, {released} released')
+    check(stats['L3.evict-M'] == released, f'{stats["L3.evict-M"]} modified blocks evicted, {released} of them of a committed epoch')
     check(stats['epoch.current_eid'] == commits + 1, f'epoch {stats["epoch.current_eid"]} after {commits} commits')
     check(stats['epoch.persisted_eid'] == commits, f'{stats["epoch.persisted_eid"]} epochs persisted, {commits} committed')
     check(0 < stats['commit.blocks-collected'] <= blocks, f'{stats["commit.blocks-collected"]} of {blocks} blocks collected')
@@ -192,12 +199,37 @@ def trace_off(run: Runner) -> None:
     check(stats['L3.evict-M'] > 100, 'the trace does not evict modified blocks, so the other cases prove little')
 
 
-def live(protocol: str) -> Callable[[Runner], None]:
+def live(protocol: str, *options: Options) -> Callable[[Runner], None]:
     def case(run: Runner) -> None:
         stats = run.stats(['--', str(FFT_DIR / 'fft'), '-p', '4', '-m', '10'], SMALL, SETS, HALF, DONUTS, COUNT_OFTEN,
                           {'caching_protocol/variant': protocol, 'perf_model/l3_cache/cache_size': 16,
-                           'epoch/max_interval_time': EPOCH_NS, 'epoch/max_interval_instructions': EPOCH_INSTRUCTIONS}, cores=4)
+                           'epoch/max_interval_time': EPOCH_NS, 'epoch/max_interval_instructions': EPOCH_INSTRUCTIONS},
+                          *options, cores=4)
         check_commits(stats, 'cache_set_threshold', 'periodic_time', 'periodic_instructions')
+    return case
+
+
+
+
+def persist_in_background(config: str = '') -> Callable[[Runner], None]:
+    """With the write buffer, the blocks of an epoch leave after its commit, and every epoch that ended is persisted."""
+    def case(run: Runner) -> None:
+        few = {'perf_model/dram/write_queue/num_entries': 8}
+        burst = run.replay(DONUTS, SETS, few, config=config)
+        check(burst['dram-write-queue.full'] > 0, 'the bursts of the commits do not fill the queue')
+        for order in ORDERS:
+            stats = run.replay(DONUTS, SETS, few, {PERSIST + 'mode': 'write_buffer', PERSIST + 'order': order},
+                               config=config)
+            print('   ', order, {key: stats.get(key) for key in ('commit.blocks', 'commit.stalls', 'commit.blocks-forced',
+                  'commit.blocks-rewritten', 'commit.blocks-released', 'dram-write-queue.full', 'epoch.current_eid', 'epoch.persisted_eid',
+                  'thread.elapsed_time')}, 'burst', burst['dram-write-queue.full'], burst['thread.elapsed_time'])
+            check(stats['commit.blocks'] > 100, f'{order}: only {stats["commit.blocks"]} blocks committed')
+            check(stats['dram.writes'] == stats['commit.blocks'] + stats['commit.blocks-released'],
+                  f'{order}: {stats["dram.writes"]} writes, {stats["commit.blocks"]} blocks, {stats["commit.blocks-released"]} released')
+            check(stats['dram-write-queue.total-read-delay'] < burst['dram-write-queue.total-read-delay'],
+                  f'{order}: the reads wait as long as before')
+            check(stats['epoch.current_eid'] - stats['epoch.persisted_eid'] <= 1, f'{order}: epochs were not persisted')
+            check(stats['dram-write-queue.full'] < burst['dram-write-queue.full'], f'{order}: the queue fills as before')
     return case
 
 
@@ -219,6 +251,27 @@ BOTH: Options = {'perf_model/l3_cache/cache_set_threshold': 0.6, 'perf_model/l3_
 # About as many entries as blocks in the LLC, and fewer ways: the directory takes blocks from the cache, modified
 # or not, but the sets of the cache still fill up and end epochs (they would not with 512 entries)
 SMALL_DIRECTORY: Options = {'perf_model/dram_directory/total_entries': 1152, 'perf_model/dram_directory/associativity': 9}
+
+PERSIST_AT_CELLS = 'crash_consistency/donuts/persist_at_cells'
+SLOW_NS = 100000
+
+
+def persist_at_cells(banks: bool) -> Callable[[Runner], None]:
+    """An epoch is persisted when its last write and then the pointer are in the cells, not when the memory
+    receives its last write."""
+    def case(run: Runner) -> None:
+        slow: Options = {'perf_model/nvm/banks/cell_write_latency' if banks else 'perf_model/pcm/write_latency': SLOW_NS}
+        config = 'nvm_banks' if banks else ''
+        off, on = (run.replay(DONUTS, SETS, slow, {PERSIST_AT_CELLS: value}, config=config) for value in ('false', 'true'))
+        commits = sum(value for name, value in on.items() if name.startswith('epoch.commits-'))
+        check(commits > 2, f'only {commits} commits')
+        # One write of the data and one of the pointer, at least, for each epoch; in femtoseconds
+        minimum = commits * 2 * SLOW_NS * 1000000
+        latency_off, latency_on = off['commit.total-persist-latency'], on['commit.total-persist-latency']
+        check(latency_off < minimum / 2, f'without the option: {latency_off} fs for {commits} epochs')
+        check(latency_on >= minimum, f'with the option: {latency_on} fs for {commits} epochs, less than {minimum}')
+    return case
+
 
 CASES: dict[str, Callable[[Runner], None]] = {
     **{f'states-{protocol}': harness('states', protocol, 1) for protocol in PROTOCOLS},
@@ -242,6 +295,21 @@ CASES: dict[str, Callable[[Runner], None]] = {
     'trace-time': trace_limit('max_interval_time', EPOCH_NS, 'periodic_time'),
     'trace-instructions': trace_limit('max_interval_instructions', EPOCH_INSTRUCTIONS, 'periodic_instructions'),
     **{f'live-{protocol}': live(protocol) for protocol in PROTOCOLS},
+    # The same coherence cases with persist/mode = write_buffer
+    **{f'drain-states-{protocol}': harness('states', protocol, 1, DRAIN) for protocol in PROTOCOLS},
+    **{f'drain-two-cores-{protocol}': harness('two-cores', protocol, 2, DRAIN) for protocol in PROTOCOLS},
+    **{f'drain-counters-{protocol}': harness('counters', protocol, 2, BOTH, DRAIN) for protocol in PROTOCOLS},
+    **{f'drain-stress-{cores}-{protocol}': harness('stress', protocol, cores, DRAIN, {PERSIST + 'order': order})
+       for cores in (1, 2, 4) for protocol, order in zip(PROTOCOLS, ORDERS)},
+    **{f'drain-stress-timeouts-{protocol}': harness('stress-timeouts', protocol, 4, HALF, DRAIN) for protocol in PROTOCOLS},
+    **{f'drain-stress-directory-{protocol}': harness('stress-timeouts', protocol, 4, HALF, SMALL_DIRECTORY, DRAIN) for protocol in PROTOCOLS},
+    **{f'drain-stress-cache-{protocol}': harness('stress-cache', protocol, 4, CACHE, DRAIN) for protocol in PROTOCOLS},
+    **{f'drain-live-{protocol}': live(protocol, DRAIN) for protocol in PROTOCOLS},
+    'persist-background': persist_in_background(),
+    'persist-background-banks': persist_in_background('nvm_banks'),
+    'persist-at-cells': persist_at_cells(banks=False),
+    'persist-at-cells-banks': persist_at_cells(banks=True),
+    'error-persist-no-queue': error('persist_at_cells needs perf_model/dram/write_queue/enabled', {PERSIST_AT_CELLS: 'true', 'perf_model/dram/write_queue/enabled': 'false'}),
     'error-dram': error('DONUTS needs an NVM as main memory', memory='dram'),
     'error-dram-cache': error('DONUTS does not support perf_model/dram/cache', memory='dram-cache'),
     'error-hybrid': error('DONUTS does not support perf_model/hybrid', memory='hybrid'),

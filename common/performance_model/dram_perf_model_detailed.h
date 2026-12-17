@@ -324,9 +324,16 @@ class DramPerfModelDetailed : public DramPerfModel
       // Bank indexes are flat: channel, rank and bank.
 
       // The open row of the bank is closed to open another one. Returns when the bank is free to open it
+      // The row a bank holds changes only when an access opens another one. Without it, a request that
+      // finds the bank idle, or arrives out of order, takes its row as the open one, and the row that was
+      // there disappears without being closed
+      bool m_rows_until_closed = false;
+
       virtual SubsecondTime closeRow(UInt64 bank, SubsecondTime now) { return now + m_bank_close_delay; }
       // A column of the open row of the bank is accessed
       virtual void accessColumn(UInt64 bank, DramCntlrInterface::access_t access_type, SubsecondTime now) {}
+      // Keeps the bank busy until this time, for an operation that is not an access
+      void holdBank(UInt64 bank, SubsecondTime from, SubsecondTime until);
 
    public:
       DramPerfModelDetailed(core_id_t core_id, UInt32 cache_block_size, AddressHomeLookup* address_home_lookup, const String& suffix = "");

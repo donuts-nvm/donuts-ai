@@ -21,8 +21,14 @@ LogRowBuffer::getBusyDelay(const SubsecondTime now) const
 }
 
 void
-LogRowBuffer::append(const IntPtr address, const SubsecondTime now)
+LogRowBuffer::append(const IntPtr address, const SubsecondTime now, const UInt64 region)
 {
+   if (!m_open.empty() && region != m_region)
+   {
+      ++m_statistics.flushes_switch;
+      flush(now);
+   }
+   m_region = region;
    m_open.push_back(address);
    ++m_statistics.records;
    if (m_open.size() >= m_parameters.capacity)
@@ -40,6 +46,14 @@ LogRowBuffer::checkpoint(const SubsecondTime now)
       ++m_statistics.flushes_checkpoint;
       flush(now);
    }
+   return m_busy_until;
+}
+
+SubsecondTime
+LogRowBuffer::close(const SubsecondTime now)
+{
+   if (!m_open.empty())
+      flush(now);
    return m_busy_until;
 }
 
@@ -67,6 +81,7 @@ LogRowBuffer::flush(const SubsecondTime now)
    }
    m_closing.swap(m_open);
    m_open.clear();
+   ++m_num_flushes;
 }
 
 }// namespace donuts

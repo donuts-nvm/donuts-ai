@@ -1,4 +1,5 @@
 #include "core.h"
+#include "core_pause.h"
 #include "network.h"
 #include "syscall_model.h"
 #include "branch_predictor.h"
@@ -321,6 +322,11 @@ Core::initiateMemoryAccess(MemComponent::component_t mem_component,
 #endif
 
    getShmemPerfModel()->setElapsedTime(ShmemPerfModel::_USER_THREAD, initial_time);
+
+   if (mem_component == MemComponent::L1_DCACHE && eip)
+      m_last_memory_eip = eip;
+   if (mem_component == MemComponent::L1_DCACHE)
+      core_pause::apply(*this);
 
    LOG_PRINT("Time(%s), %s - ADDR(0x%x), data_size(%u), START",
         itostr(initial_time).c_str(),

@@ -1,4 +1,5 @@
 #include "nvm_perf_model.h"
+#include "nvm_perf_model_banks.h"
 #include "config.h"
 #include "config.hpp"
 #include "log.h"
@@ -78,8 +79,14 @@ NvmPerfModel::loadTechnology()
 
 NvmPerfModel*
 NvmPerfModel::create(const core_id_t core_id, const UInt32 cache_block_size, const String& technology, const String& type,
-                     const String& name)
+                     const String& name, AddressHomeLookup* address_home_lookup)
 {
+   if (Sim()->getCfg()->getBool("perf_model/nvm/banks/enabled"))
+   {
+      LOG_ASSERT_ERROR(address_home_lookup, "perf_model/nvm/banks needs the NVM to be the whole main memory");
+      return new NvmPerfModelBanks(core_id, cache_block_size, technology, name, address_home_lookup);
+   }
+
    if (type == "constant")
       return new NvmPerfModelConstant(core_id, cache_block_size, technology, name);
    if (type == "readwrite")
@@ -102,10 +109,15 @@ NvmPerfModel::NvmPerfModel(const core_id_t core_id, const UInt32 cache_block_siz
     m_read_cost(loadLatency(technology, "read_latency")),
     m_write_cost(loadLatency(technology, "write_latency")),
     m_write_queue(loadWriteQueue()),
+    m_persist_at_cells(Sim()->getCfg()->getBool("crash_consistency/donuts/persist_at_cells")),
     m_total_access_latency(SubsecondTime::Zero()),
     m_total_read_access_latency(SubsecondTime::Zero()),
     m_total_write_access_latency(SubsecondTime::Zero())
 {
+   LOG_ASSERT_ERROR(!m_persist_at_cells || m_write_queue,
+                    "crash_consistency/donuts/persist_at_cells needs perf_model/dram/write_queue/enabled = true: "
+                    "without it nothing knows when a write ends");
+
    registerStatsMetric(name, core_id, "total-access-latency", &m_total_access_latency);
    registerStatsMetric(name, core_id, "total-read-access-latency", &m_total_read_access_latency);
    registerStatsMetric(name, core_id, "total-write-access-latency", &m_total_write_access_latency);
@@ -137,7 +149,7 @@ NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_si
                                const IntPtr address, const DramCntlrInterface::access_t access_type, ShmemPerf* perf,
                                bool /*is_metadata*/)
 {
-   if (!m_enabled || requester >= static_cast<core_id_t>(Config::getSingleton()->getApplicationCores()))
+   if (!isTimed(requester))
       return SubsecondTime::Zero();
 
    const SubsecondTime processing_time = m_bandwidth.getRoundedLatency(8 * pkt_size);// bytes to bits
@@ -164,9 +176,44 @@ NvmPerfModel::getAccessLatency(const SubsecondTime pkt_time, const UInt64 pkt_si
    perf->updateTime(pkt_time + queue_delay + processing_time, ShmemPerf::DRAM_BUS);
    perf->updateTime(pkt_time + access_latency, ShmemPerf::DRAM_DEVICE);
 
-   m_num_accesses++;
-   m_total_access_latency += access_latency;
-   (access_type == DramCntlrInterface::READ ? m_total_read_access_latency : m_total_write_access_latency) += access_latency;
-
+   account(access_type, access_latency);
    return access_latency;
+}
+
+SubsecondTime
+NvmPerfModel::persist(const SubsecondTime now)
+{
+   if (!m_persist_at_cells || !m_enabled)
+      return now;
+   return writePointer(now, drainWrites(now));
+}
+
+SubsecondTime
+NvmPerfModel::drainWrites(const SubsecondTime now)
+{
+   return std::max(now, m_write_queue->getCompletion());
+}
+
+SubsecondTime
+NvmPerfModel::writePointer(const SubsecondTime now, const SubsecondTime start)
+{
+   // An address that no block has, so that the queue merges it with nothing but another pointer
+   constexpr IntPtr POINTER = ~static_cast<IntPtr>(0);
+   const SubsecondTime delay = m_write_queue->write(POINTER, now, m_write_cost, start);
+   account(DramCntlrInterface::WRITE, delay);
+   return m_write_queue->getCompletion();
+}
+
+bool
+NvmPerfModel::isTimed(const core_id_t requester) const
+{
+   return m_enabled && requester < static_cast<core_id_t>(Config::getSingleton()->getApplicationCores());
+}
+
+void
+NvmPerfModel::account(const DramCntlrInterface::access_t access_type, const SubsecondTime latency)
+{
+   m_num_accesses++;
+   m_total_access_latency += latency;
+   (access_type == DramCntlrInterface::READ ? m_total_read_access_latency : m_total_write_access_latency) += latency;
 }

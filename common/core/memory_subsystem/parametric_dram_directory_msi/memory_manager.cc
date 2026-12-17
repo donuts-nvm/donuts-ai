@@ -304,7 +304,7 @@ namespace ParametricDramDirectoryMSI
 																			   getCacheBlockSize(), m_dram_controller_home_lookup);
 				Sim()->getStatsManager()->logTopology("hybrid-dram-cntlr", core->getId(), core->getId());
 			}
-			else if (const auto log = donuts::loadLogParameters(getCacheBlockSize()))
+			else if (const auto log = donuts::loadLogConfig(getCacheBlockSize()))
 			{
 				m_dram_cntlr = new donuts::LogNvmCntlr(this, getShmemPerfModel(), getCacheBlockSize(),
 				                                        m_dram_controller_home_lookup, *log);

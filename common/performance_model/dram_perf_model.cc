@@ -48,7 +48,7 @@ DramPerfModel* DramPerfModel::createDramPerfModel(core_id_t core_id, UInt32 cach
    String type = Sim()->getCfg()->getString("perf_model/dram/type");
 
    if (const auto technology = NvmPerfModel::loadTechnology())
-      return NvmPerfModel::create(core_id, cache_block_size, *technology, type);
+      return NvmPerfModel::create(core_id, cache_block_size, *technology, type, "dram", address_home_lookup);
 
    // With a single latency and no limit on the writes, the DRAM models have nothing to queue
    LOG_ASSERT_ERROR(!Sim()->getCfg()->getBool("perf_model/dram/write_queue/enabled"),

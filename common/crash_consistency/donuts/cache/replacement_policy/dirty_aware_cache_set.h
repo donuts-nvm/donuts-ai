@@ -2,6 +2,8 @@
 
 #include "cache_set.h"
 
+#include <vector>
+
 namespace donuts
 {
 
@@ -38,6 +40,11 @@ public:
    // A block of this set went from one state to another
    void trackState(CacheState::cstate_t old_state, CacheState::cstate_t new_state);
 
+   // A modified block of a committed epoch that is still to be written to the memory. It does not count for
+   // the threshold and may be evicted, which writes it back
+   void setPending(UInt32 way, bool pending);
+   [[nodiscard]] UInt32 getNumPending() const { return m_num_pending; }
+
    [[nodiscard]] static constexpr bool isDirty(const CacheState::cstate_t state) { return state == CacheState::MODIFIED || state == CacheState::OWNED; }
 
    [[nodiscard]] UInt32 getThreshold() const { return m_threshold; }
@@ -61,7 +68,9 @@ protected:
 private:
    const UInt32 m_index;
    const UInt32 m_threshold;
-   UInt32 m_num_dirty = 0;
+   UInt32 m_num_dirty   = 0;
+   UInt32 m_num_pending = 0;// of the dirty ones
+   std::vector<bool> m_pending;
 
    [[nodiscard]] bool hasCandidate() const;
 };

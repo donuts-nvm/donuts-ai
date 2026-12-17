@@ -5,6 +5,7 @@
 #include "subsecond_time.h"
 #include "stats.h"
 #include "fault_injection.h"
+#include "nvm_perf_model.h"
 #include "shmem_perf.h"
 
 #if 0
@@ -56,6 +57,21 @@ DramCntlr::~DramCntlr()
    delete [] m_dram_access_count;
 
    delete m_dram_perf_model;
+}
+
+SubsecondTime
+DramCntlr::getWriteCompletion(const SubsecondTime now)
+{
+   auto* const nvm   = dynamic_cast<NvmPerfModel*>(m_dram_perf_model);
+   auto* const queue = nvm ? nvm->getWriteQueue() : nullptr;
+   return queue ? std::max(now, queue->getLastCompletion()) : now;
+}
+
+SubsecondTime
+DramCntlr::finishEpoch(const SubsecondTime now)
+{
+   auto* const nvm = dynamic_cast<NvmPerfModel*>(m_dram_perf_model);
+   return nvm ? nvm->persist(now) : now;
 }
 
 boost::tuple<SubsecondTime, HitWhere::where_t>

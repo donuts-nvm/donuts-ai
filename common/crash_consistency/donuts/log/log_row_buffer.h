@@ -32,6 +32,7 @@ public:
       UInt64 flushes_full       = 0;
       UInt64 flushes_checkpoint = 0;
       UInt64 flushes_order      = 0;
+      UInt64 flushes_switch     = 0;// records of another log region arrived
    };
 
    explicit LogRowBuffer(const Parameters& parameters);
@@ -42,8 +43,17 @@ public:
    // How long a request that needs the log bank and arrives now waits for it
    [[nodiscard]] SubsecondTime getBusyDelay(SubsecondTime now) const;
 
-   // The value of this address, ready at this time, enters the row buffer
-   void append(IntPtr address, SubsecondTime now);
+   // The value of this address, ready at this time, enters the row buffer. region: of the log, one per
+   // epoch; the row of one region is closed when a record of another arrives
+   void append(IntPtr address, SubsecondTime now, UInt64 region = 0);
+
+   // Closes the row for a reason that the caller counts. Returns when all the records are in the cells
+   SubsecondTime close(SubsecondTime now);
+
+   // Whether some record is not in the cells, how many times the row was closed and until when the bank is busy
+   [[nodiscard]] bool hasPending() const { return !m_open.empty(); }
+   [[nodiscard]] UInt64 getNumFlushes() const { return m_num_flushes; }
+   [[nodiscard]] SubsecondTime getBusyUntil() const { return m_busy_until; }
 
    // Closes the row. Returns when all the records made until now are in the cells
    SubsecondTime checkpoint(SubsecondTime now);
@@ -61,6 +71,8 @@ private:
    std::vector<IntPtr> m_closing;// records of the latest flush
    SubsecondTime m_busy_from;    // latest period in which the bank was busy
    SubsecondTime m_busy_until;
+   UInt64 m_region      = 0;// of the records in the row buffer
+   UInt64 m_num_flushes = 0;
    bool m_timed = true;
    Statistics m_statistics;
 

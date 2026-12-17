@@ -1261,6 +1261,8 @@ namespace ParametricDramDirectoryMSI
 
 		CacheState::cstate_t cstate = m_next_cache_cntlr->getCacheState(address);
 		// CacheBlockInfo::block_type_t block_type = m_next_cache_cntlr->getCacheBlockType(address);
+		if (m_next_cache_cntlr->m_master->m_commit_cntlr && m_next_cache_cntlr->m_master->m_commit_cntlr->isPending(address))
+			cstate = CacheState::SHARED;
 
 		// TODO: increment time? tag access on next level, also data access if this is not an upgrade
 
@@ -1420,6 +1422,9 @@ namespace ParametricDramDirectoryMSI
 		// std:: cout << "Block type = " << block_type << std::endl;
 		// Check if this is any type of metadata request using the helper function
 		bool metadata_request = CacheBlockInfo::isMetadataBlockType(block_type);
+
+		if (m_master->m_commit_cntlr && mem_op_type != Core::READ)
+			m_master->m_commit_cntlr->beforeWrite(address, getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_USER_THREAD));
 
 		bool cache_hit = operationPermissibleinCache(address, mem_op_type), sibling_hit = false, prefetch_hit = false;
 		bool first_hit = cache_hit;
@@ -2153,6 +2158,10 @@ namespace ParametricDramDirectoryMSI
 											&eviction, &evict_address, &evict_block_info, evict_buf,
 											getShmemPerfModel()->getElapsedTime(thread_num), this, block_type);
 
+		// Only a block of a committed epoch, not written yet, may be evicted while modified
+		if (eviction && m_master->m_commit_cntlr)
+			m_master->m_commit_cntlr->trackState(evict_address, evict_block_info.getCState(), CacheState::INVALID, *getShmemPerfModel());
+
 		SharedCacheBlockInfo *cache_block_info = setCacheState(address, cstate);
 
 		if (Sim()->getInstrumentationMode() == InstMode::CACHE_ONLY)
@@ -2617,6 +2626,13 @@ namespace ParametricDramDirectoryMSI
 			requester = request->cache_cntlr->m_core_id;
 		}
 
+		// The memory wrote a block of a committed epoch: nothing to look up
+		if (shmem_msg_type == PrL1PrL2DramDirectoryMSI::ShmemMsg::COMMIT_ACK_REP)
+		{
+			m_master->m_commit_cntlr->handleWriteAck(getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD));
+			return;
+		}
+
 		acquireStackLock(address);
 		MYLOG("begin");
 
@@ -2727,6 +2743,10 @@ namespace ParametricDramDirectoryMSI
 		releaseStackLock(address);
 
 		MYLOG("done");
+
+		// An eviction or an invalidation may have taken the last pending block
+		if (m_master->m_commit_cntlr)
+			m_master->m_commit_cntlr->finishIfDrained(getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD));
 	}
 
 	void

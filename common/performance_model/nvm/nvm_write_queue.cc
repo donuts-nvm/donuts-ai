@@ -6,6 +6,7 @@ NvmWriteQueue::NvmWriteQueue(const Parameters& parameters) :
     m_parameters(parameters),
     m_writers(parameters.parallel_writes, SubsecondTime::Zero()),
     m_last(SubsecondTime::Zero()),
+    m_last_completion(SubsecondTime::Zero()),
     m_blocked_from(SubsecondTime::Zero()),
     m_blocked_until(SubsecondTime::Zero())
 {
@@ -16,16 +17,25 @@ SubsecondTime
 NvmWriteQueue::write(const IntPtr address, const SubsecondTime now, const SubsecondTime write_cost,
                      const SubsecondTime not_before)
 {
+   return write(address, now, [=](SubsecondTime) { return write_cost; }, not_before);
+}
+
+SubsecondTime
+NvmWriteQueue::write(const IntPtr address, const SubsecondTime now,
+                     const std::function<SubsecondTime(SubsecondTime)>& cost, const SubsecondTime not_before)
+{
    SubsecondTime delay    = getBlockedDelay(now);
    SubsecondTime accepted = std::max(now + delay, m_last);
    removeCompleted(accepted);
    ++m_statistics.writes;
 
-   if (m_parameters.merging && std::ranges::any_of(m_entries, [=](const Entry& entry) {
-          return entry.address == address && entry.start > accepted;
-       }))
+   const auto merged = m_parameters.merging ? std::ranges::find_if(m_entries, [=](const Entry& entry) {
+      return entry.address == address && entry.start > accepted;
+   }) : m_entries.end();
+   if (m_parameters.merging && merged != m_entries.end())
    {
       ++m_statistics.merged;
+      m_last_completion = merged->completion;
    }
    else
    {
@@ -45,7 +55,8 @@ NvmWriteQueue::write(const IntPtr address, const SubsecondTime now, const Subsec
       const SubsecondTime ready = std::max(accepted, *writer);
       const SubsecondTime start = std::max(ready, not_before);
       m_statistics.total_barrier_delay += start - ready;
-      *writer                   = start + write_cost;
+      *writer                   = start + cost(start);
+      m_last_completion         = *writer;
       const auto position       = std::ranges::upper_bound(m_entries, *writer, {}, &Entry::completion);
       m_entries.insert(position, { address, start, *writer });
       m_last = accepted;

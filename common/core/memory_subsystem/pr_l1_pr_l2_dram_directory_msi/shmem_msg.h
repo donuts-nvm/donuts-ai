@@ -38,6 +38,9 @@ namespace PrL1PrL2DramDirectoryMSI
             DRAM_READ_REP,
             // Cache > tag directory, commit of an epoch (donuts::CommitCntlr)
             COMMIT_REQ,    // a modified block is written to memory and becomes clean, but the cache keeps it
+            // As COMMIT_REQ, but the memory reports when the write left its write queue (DONUTS write buffer)
+            COMMIT_ACK_REQ,// cache > tag directory > DRAM
+            COMMIT_ACK_REP,// DRAM > tag directory > cache
             // Cache > tag directory > DRAM
             PERSIST_REQ,   // follows the last write of the epoch on each path
             // Cache > tag directory > DRAM, the log of DONUTS (donuts::LogNvmCntlr)

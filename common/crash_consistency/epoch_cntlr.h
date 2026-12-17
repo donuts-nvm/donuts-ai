@@ -62,7 +62,8 @@ public:
 
    // All data of the epochs up to eid are in the NVM. Takes effect after the HOOK_EPOCH_COMMITTED of the
    // last one, if called before it or from within it
-   void notifyPersisted(UInt64 eid);
+   // persisted_at: when they got there, if it is not the current time (it may be later)
+   void notifyPersisted(UInt64 eid, std::optional<SubsecondTime> persisted_at = std::nullopt);
 
 private:
    const UInt32 m_domain_id;
@@ -81,7 +82,7 @@ private:
    std::array<UInt64, static_cast<size_t>(CheckpointReason::NUM_REASONS)> m_commits{};
 
    void advance(const CommitRequest& request);
-   void persist(UInt64 eid);
+   void persist(UInt64 eid, std::optional<SubsecondTime> persisted_at = std::nullopt);
    void checkTimeout(const Watchdog::Event& event);
    void callHooks(HookType::hook_type_t type, UInt64 eid, SubsecondTime time, const CommitRequest* request = nullptr) const;
 

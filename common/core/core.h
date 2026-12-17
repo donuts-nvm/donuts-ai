@@ -110,6 +110,9 @@ class Core
          port of an attached accelerator (see AmeTile). */
       MemoryResult accessMemoryAt(MemComponent::component_t level, mem_op_t mem_op_type, IntPtr address, UInt32 size, IntPtr eip, SubsecondTime now);
 
+      // The PC of the instruction of the latest access to the data cache, or 0 if unknown
+      IntPtr getLastMemoryEip() const { return m_last_memory_eip; }
+
       void logMemoryHit(bool icache, mem_op_t mem_op_type, IntPtr address, MemModeled modeled = MEM_MODELED_NONE, IntPtr eip = 0);
       bool countInstructions(IntPtr address, UInt32 count);
 
@@ -152,6 +155,7 @@ class Core
       }
 
    private:
+      IntPtr m_last_memory_eip = 0;
       core_id_t m_core_id;
       const ComponentPeriod* m_dvfs_domain;
       MemoryManagerBase *m_memory_manager;

@@ -36,7 +36,7 @@ loadMechanismType(config::Config& cfg)
 
    // Remove once the mechanism is complete: until then its results are optimistic
    if (*type == MechanismType::DONUTS)
-      LOG_PRINT_WARNING("%s = donuts: recovery and the pause of the cores are not modelled, and there is no log unless perf_model/nvm/log_policy = lor",
+      LOG_PRINT_WARNING("%s = donuts: recovery and the pause of the cores are not modelled, and there is no log unless perf_model/nvm/log_policy chooses one",
                         MECHANISM_KEY);
 
    return *type;

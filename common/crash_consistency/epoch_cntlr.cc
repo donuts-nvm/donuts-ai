@@ -67,20 +67,20 @@ void EpochCntlr::depend(const EpochCntlr& source, const UInt64 eid)
    m_domain.depend(source.m_domain, eid);
 }
 
-void EpochCntlr::notifyPersisted(const UInt64 eid)
+void EpochCntlr::notifyPersisted(const UInt64 eid, const std::optional<SubsecondTime> persisted_at)
 {
    LOG_ASSERT_ERROR(eid < getCurrentEID(), "Epoch %" PRIu64 " of domain %u persisted before its commit", eid, m_domain_id);
    LOG_ASSERT_ERROR(isPersistable(eid), "Epoch %" PRIu64 " of domain %u persisted before an epoch it depends on",
                     eid, m_domain_id);
-   persist(eid);
+   persist(eid, persisted_at);
 }
 
-void EpochCntlr::persist(const UInt64 eid)
+void EpochCntlr::persist(const UInt64 eid, const std::optional<SubsecondTime> persisted_at)
 {
    if (!m_domain.beginPersist(eid))
       return;
    while (const UInt64 persisted = m_domain.persistNext())
-      callHooks(HookType::HOOK_EPOCH_PERSISTED, persisted, getGlobalTime());
+      callHooks(HookType::HOOK_EPOCH_PERSISTED, persisted, persisted_at.value_or(getGlobalTime()));
 }
 
 // Only the thread that began the commit gets here

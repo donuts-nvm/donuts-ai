@@ -51,15 +51,31 @@ void DramCntlrInterface::handleMsgFromTagDirectory(core_id_t sender, PrL1PrL2Dra
       }
 
       case PrL1PrL2DramDirectoryMSI::ShmemMsg::PERSIST_REQ:
-         donuts::CommitCntlr::handlePersistReq(shmem_msg->getDataBuf(), shmem_msg->getDataLength());
+      {
+         donuts::CommitCntlr::handlePersistReq(shmem_msg->getDataBuf(), shmem_msg->getDataLength(), finishEpoch(msg_time));
          break;
+      }
+
+      case PrL1PrL2DramDirectoryMSI::ShmemMsg::COMMIT_ACK_REQ:
+      {
+         const IntPtr address = shmem_msg->getAddress();
+         putDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(), msg_time,
+                       CacheBlockInfo::isMetadataBlockType(shmem_msg->getBlockType()));
+         getShmemPerfModel()->setElapsedTime(ShmemPerfModel::_SIM_THREAD, getWriteCompletion(msg_time));
+         getMemoryManager()->sendMsg(PrL1PrL2DramDirectoryMSI::ShmemMsg::COMMIT_ACK_REP,
+               MemComponent::DRAM, MemComponent::TAG_DIR,
+               shmem_msg->getRequester(), sender, address,
+               nullptr, 0,
+               HitWhere::UNKNOWN, &m_ack_perf, ShmemPerfModel::_SIM_THREAD);
+         break;
+      }
 
       case PrL1PrL2DramDirectoryMSI::ShmemMsg::LOG_REQ:
          handleLogReq(shmem_msg->getAddress(), shmem_msg->getRequester(), msg_time);
          break;
 
       case PrL1PrL2DramDirectoryMSI::ShmemMsg::LOG_CHECKPOINT_REQ:
-         handleLogCheckpointReq(shmem_msg->getRequester(), msg_time);
+         handleLogCheckpointReq(shmem_msg->getAddress(), shmem_msg->getRequester(), msg_time);
          break;
 
       default:
@@ -73,7 +89,7 @@ void DramCntlrInterface::handleLogReq(IntPtr, core_id_t, SubsecondTime)
    LOG_PRINT_ERROR("This memory controller keeps no log");
 }
 
-void DramCntlrInterface::handleLogCheckpointReq(core_id_t, SubsecondTime)
+void DramCntlrInterface::handleLogCheckpointReq(IntPtr, core_id_t, SubsecondTime)
 {
    LOG_PRINT_ERROR("This memory controller keeps no log");
 }

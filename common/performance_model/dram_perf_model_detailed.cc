@@ -901,7 +901,8 @@ SubsecondTime DramPerfModelDetailed::getAccessLatency(SubsecondTime pkt_time, UI
    {
       // Request is in the future - update max time
       bank_info.max_time = t_now;
-      bank_info.open_page = addr.page;
+      if (!m_rows_until_closed)
+         bank_info.open_page = addr.page;
    }
    else
    {
@@ -909,7 +910,8 @@ SubsecondTime DramPerfModelDetailed::getAccessLatency(SubsecondTime pkt_time, UI
       auto result = fallsWithinInterval(addr.page, t_now, crb);
       t_avail = result.first;
       bank_info.t_avail = result.first;
-      bank_info.open_page = result.second.open_page;
+      if (!m_rows_until_closed)
+         bank_info.open_page = result.second.open_page;
    }
 
    //--- Stage 4: Row Buffer Hit/Miss Logic ---
@@ -1266,6 +1268,17 @@ SubsecondTime DramPerfModelDetailed::getAccessLatency(SubsecondTime pkt_time, UI
  * @param address    Physical memory address (used for channel selection)
  * @return Bus transfer time + queue delay
  */
+void DramPerfModelDetailed::holdBank(UInt64 bank, SubsecondTime from, SubsecondTime until)
+{
+   BankInfo& bank_info = m_banks[bank];
+   // A request that is not after max_time takes its wait from the intervals, not from t_avail
+   bank_info.m_bank_busy_intervals.push(IntervalNode{ from, until, static_cast<IntPtr>(bank_info.open_page) });
+   if (bank_info.m_bank_busy_intervals.size() > 100)
+      cleanupBusyIntervals(bank);
+   bank_info.t_avail = std::max(bank_info.t_avail, until);
+   bank_info.max_time = std::max(bank_info.max_time, until);
+}
+
 SubsecondTime DramPerfModelDetailed::getAccessLatencyUnmodelled(SubsecondTime pkt_time,
                                                                  UInt64 pkt_size,
                                                                  core_id_t requester,

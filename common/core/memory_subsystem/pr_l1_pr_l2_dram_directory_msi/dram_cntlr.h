@@ -52,6 +52,9 @@ namespace PrL1PrL2DramDirectoryMSI
 
          virtual void enablePerfModel() { m_dram_perf_model->enable(); }
          virtual void disablePerfModel() { m_dram_perf_model->disable(); }
+         // With an NVM, the epoch may only be persisted when its writes are in the cells (NvmPerfModel::persist)
+         SubsecondTime finishEpoch(SubsecondTime now) override;
+         SubsecondTime getWriteCompletion(SubsecondTime now) override;
          
          DramPerfModel* getDramPerfModel() { return m_dram_perf_model; }
 

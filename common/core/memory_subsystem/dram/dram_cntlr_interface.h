@@ -5,12 +5,12 @@
 #include "subsecond_time.h"
 #include "hit_where.h"
 #include "shmem_msg.h"
+#include "shmem_perf.h"
 
 #include "boost/tuple/tuple.hpp"
 
 class MemoryManagerBase;
 class ShmemPerfModel;
-class ShmemPerf;
 
 class DramCntlrInterface
 {
@@ -18,6 +18,7 @@ class DramCntlrInterface
       MemoryManagerBase* m_memory_manager;
       ShmemPerfModel* m_shmem_perf_model;
       UInt32 m_cache_block_size;
+      ShmemPerf m_ack_perf;// of COMMIT_ACK_REP, which no one measures
 
       
       MemoryManagerBase* getMemoryManager() { return m_memory_manager; }
@@ -35,7 +36,9 @@ class DramCntlrInterface
          : m_memory_manager(memory_manager)
          , m_shmem_perf_model(shmem_perf_model)
          , m_cache_block_size(cache_block_size)
-      {}
+      {
+         m_ack_perf.disable();
+      }
       virtual ~DramCntlrInterface() {}
 
       virtual boost::tuple<SubsecondTime, HitWhere::where_t> getDataFromDram(IntPtr address, core_id_t requester, Byte* data_buf, SubsecondTime now, ShmemPerf *perf,bool is_matadata) = 0;
@@ -45,7 +48,11 @@ class DramCntlrInterface
 
       // The messages of a log, which only a controller that keeps one receives (donuts::LogNvmCntlr)
       virtual void handleLogReq(IntPtr address, core_id_t requester, SubsecondTime now);
-      virtual void handleLogCheckpointReq(core_id_t requester, SubsecondTime now);
+      virtual void handleLogCheckpointReq(IntPtr strategies, core_id_t requester, SubsecondTime now);
+      // All the writes of an epoch arrived. Returns when it is persisted
+      virtual SubsecondTime finishEpoch(const SubsecondTime now) { return now; }
+      // When the block of the last write leaves the write queue
+      virtual SubsecondTime getWriteCompletion(const SubsecondTime now) { return now; }
 };
 
 #endif // __DRAM_CNTLR_INTERFACE_H

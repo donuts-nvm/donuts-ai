@@ -32,6 +32,8 @@
 #define private public
 #define protected public
 #include "region_cache.h"
+#include "nvm_row_device.h"
+#include "shmem_perf.h"
 #include "cache_cntlr.h"
 #include "config.hpp"
 #include "core_manager.h"
@@ -154,6 +156,10 @@ UInt32 checkCounters()
    return count;
 }
 
+donuts::CommitCntlr& committer() { return *llc().m_master->m_commit_cntlr; }
+// With persist/mode = write_buffer, the blocks of a committed epoch that are still to be written; else zero
+UInt32 numPending() { return committer().m_num_pending; }
+
 // What has to hold in every commit
 struct Observer
 {
@@ -218,7 +224,8 @@ struct Observer
    void committed(const UInt64 argument)
    {
       checkStopped();
-      CHECK(checkCounters() == 0, "the cache still has modified blocks");
+      const UInt32 pending = numPending();
+      CHECK(checkCounters() == pending, "the cache still has modified blocks that are not pending: {} are", pending);
       for (auto* cntlr: getUpper())
          forEachBlock(*cntlr, [&](const IntPtr address, const CacheState::cstate_t state) {
             const auto block = before.find(address);
@@ -230,14 +237,15 @@ struct Observer
       forEachBlock(llc(), [&](const IntPtr address, const CacheState::cstate_t state) {
          ++valid;
          const auto& block   = before.at(address);
-         const auto expected = block.state == CacheState::MODIFIED ? cleanState() : block.state;
+         const bool is_pending = state == CacheState::MODIFIED && committer().findPending(address).has_value();
+         const auto expected   = block.state != CacheState::MODIFIED ? block.state : is_pending ? CacheState::MODIFIED : cleanState();
          CHECK(state == expected, "{:x}: {} became {}", address, CStateString(block.state), CStateString(state));
          std::array<Byte, BLOCK_SIZE> data;
          llc().retrieveCacheBlock(address, data.data(), ShmemPerfModel::_SIM_THREAD, false);
          CHECK(data == block.data, "{:x} does not have the newest value", address);
       });
       CHECK(valid == before.size(), "{} blocks of {} left", valid, before.size());
-      CHECK(stat("commit", "blocks") == blocks_stat + blocks, "{} blocks", blocks);
+      CHECK(stat("commit", "blocks") + pending == blocks_stat + blocks, "{} blocks, {} pending", blocks, pending);
       CHECK(stat("commit", "blocks-collected") == collected_stat + collected, "{} collected, expected {}", stat("commit", "blocks-collected") - collected_stat, collected);
       total_blocks += blocks;
       max_collected = std::max(max_collected, collected);
@@ -673,11 +681,20 @@ void testStress(const bool timeouts, const String& reason = "cache_set_threshold
    CHECK(observer.max_collected > 0, "no value was collected");
    // A modified block reaches the NVM in a commit, or because the directory evicted its entry
    CHECK(writes >= observer.total_blocks && writes <= observer.total_blocks + flushes, "{} writes, {} blocks, {} flushes", writes, observer.total_blocks, flushes);
-   CHECK(stat("L3", "evict-M") == 0, "{} modified blocks evicted", stat("L3", "evict-M"));
+   // Only a block of a committed epoch that was not written yet may leave the cache while modified. The
+   // directory may also take such a block, which is not an eviction
+   const UInt64 evicted = stat("L3", "evict-M"), released = committer().m_num_released;
+   if (committer().m_order)
+      CHECK(evicted <= released && released <= evicted + flushes, "{} modified blocks evicted, {} released, {} flushes", evicted, released, flushes);
+   else
+      CHECK(evicted == 0, "{} modified blocks evicted", evicted);
    const bool small_directory = Sim()->getCfg()->getInt("perf_model/dram_directory/total_entries") < static_cast<SInt64>(num_blocks);
    CHECK(small_directory == (flushes > 100), "{} entries evicted by the directory", flushes);
    fprintf(out, "INFO %lu commits (%lu by %s), %lu blocks, up to %lu collected, %lu writes\n",
            observer.commits, by_threshold, reason.c_str(), observer.total_blocks, observer.max_collected, writes);
+   if (committer().m_order)
+      fprintf(out, "INFO write buffer: %lu stalls, %lu forced, %lu rewritten, %lu released\n", committer().m_num_stalls,
+              committer().m_num_forced, committer().m_num_rewritten, committer().m_num_released);
 }
 
 // With LoR (testing/test_log.py): a block gets a record when the NVM is read, and again at its first
@@ -749,6 +766,37 @@ void testForeignCommit()
 
 // The MMU would modify the L2 without telling the LLC
 // The regions of the EpochPredictor in a cache of the simulator (testing/test_log.py)
+// A bank of the NVM keeps one row open: another row has to wait for it to be closed, which writes it to
+// the cells if it was modified, however long the bank has been idle
+void testRows()
+{
+   NvmRowDevice device(1, BLOCK_SIZE, memory(0).getDramControllerHomeLookup(), "rows-test");
+   constexpr IntPtr row = 0, same_row = 64, other_row = 64 * 64 * 32;// 64 blocks in a row, 32 banks
+   CHECK(device.locate(row).bank == device.locate(other_row).bank && device.locate(row).row != device.locate(other_row).row,
+         "not two rows of a bank");
+
+   ShmemPerf perf;
+   const auto write = [&](const IntPtr address, const UInt64 at_ns) {
+      return device.getAccessLatency(SubsecondTime::NS(at_ns), BLOCK_SIZE, 0, address,
+                                     DramCntlrInterface::WRITE, &perf, false).getNS();
+   };
+   write(row, 1000);
+   const UInt64 hit      = write(same_row, 100000);
+   const UInt64 conflict = write(other_row, 200000);
+   CHECK(hit < 135, "a write to the open row took {} ns", hit);
+   // A request from the past, when the first row was the open one: the bank holds the other row now
+   const UInt64 late     = write(row, 150000);
+   CHECK(conflict >= 380 + 135, "a write to another row of an idle bank took {} ns, without closing the row", conflict);
+   CHECK(late >= 380 + 135, "a late write to a row that is not open anymore took {} ns", late);
+
+   // The end of an epoch writes the modified rows: an access that arrives during it waits for the bank
+   const UInt64 done = device.closeRows(SubsecondTime::NS(300000)).getNS();
+   CHECK(done >= 300380, "the rows were written at {} ns", done);
+   const UInt64 during = write(row, 300010);
+   CHECK(during >= done - 300010, "an access during the write of the row took {} ns, and the bank is busy until {} ns",
+         during, done);
+}
+
 void testPredictor()
 {
    // One set of two ways. With lru, the region used least recently leaves
@@ -792,7 +840,7 @@ void run(UInt64)
       { "states", testStates }, { "two-cores", testTwoCores }, { "threshold", testThreshold }, { "order", testOrder }, { "locks", testLocks }, { "stress", [] { testStress(false); } },
       { "stress-timeouts", [] { testStress(true); } },
       { "stress-cache", [] { testStress(true, "cache_threshold"); } }, { "cache-threshold", testCacheThreshold }, { "both-thresholds", testBothThresholds }, { "counters", testCounters },
-      { "foreign-commit", testForeignCommit }, { "payload", testPayload }, { "log", testLog }, { "predictor", testPredictor }
+      { "foreign-commit", testForeignCommit }, { "payload", testPayload }, { "log", testLog }, { "predictor", testPredictor }, { "rows", testRows }
    };
    cases.at(getenv("COMMIT_CASE"))();
    finish("PASS");

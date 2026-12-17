@@ -10,7 +10,8 @@ namespace donuts
 DirtyAwareCacheSet::DirtyAwareCacheSet(const Parameters& parameters) :
     CacheSet(parameters.cache_type, parameters.associativity, parameters.block_size, false),
     m_index(parameters.index),
-    m_threshold(parameters.threshold)
+    m_threshold(parameters.threshold),
+    m_pending(parameters.associativity, false)
 {
    LOG_ASSERT_ERROR(m_threshold >= 1 && m_threshold <= m_associativity,
                     "Invalid threshold of dirty blocks: %u (expected: 1 to %u)", m_threshold, m_associativity);
@@ -19,9 +20,10 @@ DirtyAwareCacheSet::DirtyAwareCacheSet(const Parameters& parameters) :
 bool
 DirtyAwareCacheSet::needsCommit() const
 {
+   const UInt32 dirty = m_num_dirty - m_num_pending;// of the running epoch
    if (m_num_dirty == 0)
       return false;
-   if (m_num_dirty >= m_threshold)
+   if (dirty >= m_threshold)
       return findFreeWay() == NO_WAY;
 
    // Blocks in SHARED_UPGRADING cannot leave either, so there may be no candidate below the threshold. A free
@@ -69,7 +71,15 @@ bool
 DirtyAwareCacheSet::isCandidate(const UInt32 way) const
 {
    const auto state = peekBlock(way)->getCState();
-   return !isDirty(state) && state != CacheState::SHARED_UPGRADING;
+   return (!isDirty(state) || m_pending[way]) && state != CacheState::SHARED_UPGRADING;
+}
+
+void
+DirtyAwareCacheSet::setPending(const UInt32 way, const bool pending)
+{
+   LOG_ASSERT_ERROR(way < m_associativity && m_pending[way] != pending, "Invalid change of the pending way %u of set %u", way, m_index);
+   m_pending[way] = pending;
+   m_num_pending += pending ? 1 : -1;
 }
 
 bool

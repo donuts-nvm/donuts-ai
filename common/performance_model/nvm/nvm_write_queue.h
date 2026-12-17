@@ -3,6 +3,8 @@
 #include "fixed_types.h"
 #include "subsecond_time.h"
 
+#include <algorithm>
+#include <functional>
 #include <vector>
 
 // Writes accepted by the memory controller and not yet in the cells of the NVM.
@@ -42,6 +44,17 @@ public:
    SubsecondTime write(IntPtr address, SubsecondTime now, SubsecondTime write_cost,
                        SubsecondTime not_before = SubsecondTime::Zero());
 
+   // The same, when what the write keeps busy depends on when it starts: cost(start) is called once, unless
+   // the write is merged
+   SubsecondTime write(IntPtr address, SubsecondTime now, const std::function<SubsecondTime(SubsecondTime)>& cost,
+                       SubsecondTime not_before = SubsecondTime::Zero());
+
+   // When the last of the writes accepted until now is done
+   // When the block of the last write() leaves the queue
+   [[nodiscard]] SubsecondTime getLastCompletion() const { return m_last_completion; }
+
+   [[nodiscard]] SubsecondTime getCompletion() const { return *std::ranges::max_element(m_writers); }
+
    // How long a read that arrives now is held back
    SubsecondTime read(SubsecondTime now);
 
@@ -60,6 +73,7 @@ private:
    std::vector<Entry> m_entries;        // by completion
    std::vector<SubsecondTime> m_writers;// when each becomes free
    SubsecondTime m_last;                // latest acceptance
+   SubsecondTime m_last_completion;
    SubsecondTime m_blocked_from;        // latest period in which no request was accepted
    SubsecondTime m_blocked_until;
    Statistics m_statistics;

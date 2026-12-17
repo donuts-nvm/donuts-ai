@@ -185,6 +185,7 @@ DramDirectoryCntlr::handleMsgFromL2Cache(core_id_t sender, ShmemMsg* shmem_msg)
          break;
 
       case ShmemMsg::COMMIT_REQ:
+      case ShmemMsg::COMMIT_ACK_REQ:
          MYLOG("COMMIT REQ<%u @ %lx", sender, address);
          processCommitReqFromL2Cache(sender, shmem_msg);
          break;
@@ -226,6 +227,16 @@ DramDirectoryCntlr::handleMsgFromDRAM(core_id_t sender, ShmemMsg* shmem_msg)
    {
       case ShmemMsg::DRAM_READ_REP:
          processDRAMReply(sender, shmem_msg);
+         break;
+
+      case ShmemMsg::COMMIT_ACK_REP:
+         // Back to the cache that wrote
+         getMemoryManager()->sendMsg(ShmemMsg::COMMIT_ACK_REP,
+               MemComponent::TAG_DIR, MemComponent::LAST_LEVEL_CACHE,
+               shmem_msg->getRequester(), shmem_msg->getRequester(), shmem_msg->getAddress(),
+               nullptr, 0,
+               HitWhere::UNKNOWN, &m_dummy_shmem_perf,
+               ShmemPerfModel::_SIM_THREAD);
          break;
 
       default:
@@ -1252,8 +1263,19 @@ DramDirectoryCntlr::processCommitReqFromL2Cache(core_id_t sender, ShmemMsg* shme
    else
       directory_block_info->setDState(DirectoryState::EXCLUSIVE);
 
-   sendDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(),
-                  getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD), shmem_msg->getBlockType());
+   if (shmem_msg->getMsgType() == ShmemMsg::COMMIT_ACK_REQ)
+   {
+      // No NUCA cache with DONUTS: straight to the memory, which answers
+      getMemoryManager()->sendMsg(ShmemMsg::COMMIT_ACK_REQ,
+            MemComponent::TAG_DIR, MemComponent::DRAM,
+            shmem_msg->getRequester(), m_dram_controller_home_lookup->getHome(address), address,
+            shmem_msg->getDataBuf(), getCacheBlockSize(),
+            HitWhere::UNKNOWN, &m_dummy_shmem_perf,
+            ShmemPerfModel::_SIM_THREAD, shmem_msg->getBlockType());
+   }
+   else
+      sendDataToDram(address, shmem_msg->getRequester(), shmem_msg->getDataBuf(),
+                     getShmemPerfModel()->getElapsedTime(ShmemPerfModel::_SIM_THREAD), shmem_msg->getBlockType());
 }
 
 void

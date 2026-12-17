@@ -43,7 +43,7 @@ repositório. Consulte-a junto com esta.
 | LLC/controlador DONUTS | `crash_consistency/donuts/cache/{last_level_cache,cache_cntlr}.cc` | opera | exige LLC unificada e *write-back*; ver D8 e D10 |
 | `COMMIT_REQ` no diretório | `pr_l1_pr_l2_dram_directory_msi/dram_directory_cntlr.cc` | opera | grava na NVM e passa M→S |
 | `NvmCntlr` DONUTS (LoR/LoW) | `crash_consistency/donuts/nvm/nvm_cntlr.cc` | **esboço**: só repassa | LoR/LoW operam em `donuts_7.4` e `donuts-old` |
-| `LogRowBuffer` | idem | criado, **não usado** | no 9.0 deste repositório, ver "*Log* com LoR" |
+| `LogRowBuffer` | idem | criado, **não usado** | no 9.0 deste repositório, ver "*Logs* do DONUTS" |
 | `EpochPredictor` | `crash_consistency/donuts/nvm/epoch_predictor.cc` | criado, **não consultado** | ver D5 |
 | `WriteBufferPerfModel` | `common/performance_model/write_buffer_perf_model.*` | existe | ver D3; em `donuts_7.4`, o *write buffer* é a divisão do atraso de fila (`nvm_perf_model_constant.cc`, "FIX-ME: Gambiarra") |
 | `HOOK_EPOCH_PERSISTED` | `common/system/hooks_manager.h` | declarado, **nunca emitido** | |
@@ -92,7 +92,7 @@ programa marca regiões com `SimPlaceInNvm` e `SimPlaceInDram` (`include/sim_api
 
 Limitações:
 
-- sem bancos nem linhas (R4, `IMPLEMENTATION.md` §3.6) e sem *log*; a junção de escritas da fila ignora a
+- neste modelo de fila não há bancos nem linhas (com `nvm_banks` há; ver "*Logs* do DONUTS"); a junção de escritas da fila ignora a
   época, o que precisa mudar antes de usá-la no DONUTS (ver D3);
 - na (d): a página é alocada no primeiro acesso e não migra, logo a marcação vem antes dele; instruções e
   tabelas de páginas ficam na DRAM; as duas memórias usam o mesmo `type`; o `HitWhere` é `DRAM` para
@@ -182,12 +182,28 @@ Limitações:
   Optane medido (2,3 GB/s por DIMM, Yang et al., FAST 2020) use 11 com os 300 ns de `technology = optane`. Os 12,8 GB/s da
   tese são a taxa do canal (`per_controller_bandwidth`), não a de gravação nas células. FFT `-m 14`, época de 100 µs, tempo
   simulado: 4,43 ms sem o mecanismo; com ele, 13,56 ms (1), 8,23 ms (2), 5,17 ms (8), 4,55 ms (32) e 4,46 ms (sem a fila);
-- não implementado: envio a partir dos conjuntos mais cheios (`fullest_first`).
+- com `persist/mode = burst` (padrão), todos os blocos são enviados no próprio *commit*.
 
-## *Log* com LoR no 9.0
+### Persistência em segundo plano (`persist/mode = write_buffer`)
 
-Implementado em 16/12/2026, em `common/crash_consistency/donuts/log/`; suíte `make regress_log`. Desligado por padrão.
-Uso:
+Implementada em 17/12/2026, ainda sem *commit* no git. Comportamento e chaves: `HOW-TO-USE.md`, seção 4.1.
+
+- Blocos pendentes ficam em M na LLC (`DirtyAwareCacheSet::setPending`, `CommitCntlr::m_pending`); uma cache acima só os
+  recebe em S (`copyDataFromNextLevel`), e toda escrita volta à LLC (`beforeWrite`).
+- Controle de fluxo: mensagens `COMMIT_ACK_REQ` e `COMMIT_ACK_REP` (LLC, diretório, memória), com a resposta no instante
+  em que a escrita sai da fila (`NvmWriteQueue::getLastCompletion`).
+- Ordem: `PersistOrder` (`persist_order.{h,cc}`), teste de unidade em `testing/log/persist_order_test.cc`.
+- Verificação: casos `drain-*` de `testing/test_commit.py` (estados, dois núcleos, contadores e estresse com valores,
+  três protocolos) e `persist-background*`.
+- Limitações: a escrita em bloco pendente e a substituição não esperam vaga na fila (só a fila de escrita cheia atrasa as
+  leituras); uma leitura não é atendida pela própria fila (seção do *write buffer* na tese); a pausa do *commit* que
+  espera a época anterior é aplicada quando a memória responde, no próximo acesso de cada núcleo (`core_pause`).
+
+## *Logs* do DONUTS no 9.0: LoR, LoW e híbrido
+
+LoR implementada em 16/12/2026; LoW em ondas, híbrido e bancos da NVM em 17/12/2026, em
+`common/crash_consistency/donuts/log/` e `common/performance_model/nvm/`; suíte `make regress_log`. Desligado por padrão.
+`perf_model/nvm/log_policy` aceita `none`, `lor`, `low` e `hybrid`. Uso da LoR:
 
 ```sh
 -c memory_organizations/nvm -g --crash_consistency/mechanism=donuts -g --perf_model/nvm/log_policy=lor \
@@ -197,7 +213,7 @@ Uso:
 
 `size` (bytes) e `flush_latency` (ns) não têm padrão; `record_size` é 64 B. A capacidade é `size / record_size`.
 
-Comportamento (Cap. 4 da tese; onde ela e o artigo divergem, vale a tese, por decisão do autor):
+Comportamento da LoR (Cap. 4 da tese; onde ela e o artigo divergem, vale a tese, por decisão do autor):
 
 - cada leitura da NVM gera um registro (`LogNvmCntlr`), sem custo enquanto o banco de *log* está livre;
 - a primeira modificação, numa época, de um bloco que está na LLC desde uma anterior gera um `LOG_REQ`, sem dado no
@@ -214,10 +230,45 @@ Estatísticas (`log.*`): `records`, `requests` (primeiras modificações), `flus
 
 Exige `write_queue` ligada e sem junção de escritas (ela ignora a época, D3).
 
-Limitações: um único banco de *log*, sem bancos nem linhas de dados (R4 continua pendente); sem regiões de *log*,
-`CKP` sem marca de época persistida, sem conteúdo dos registros e sem recuperação; gravações do *log* nas células não
-são contadas em bytes nem em energia; o artigo (§6.1.2) cobra o fechamento do pedido que estoura o *buffer*, e aqui
-quem paga é quem vem depois.
+### Bancos e linhas da NVM (R4)
+
+`-c memory_organizations/nvm -c nvm_banks` (`perf_model/nvm/banks/enabled`). `NvmRowDevice` estende o modelo `ddr` do
+Sniper: a linha fica aberta até outra ser necessária e, se modificada, só então é gravada nas células
+(`cell_write_latency`, com `cell_write_interval` por *rank*); no fim da época todas são gravadas. Estatísticas:
+`dram-banks.cell-writes`. Valores padrão (DDR5 de 32 bancos, linha de 4 KB, STT-MRAM Everspin) vêm do script
+`scripts/simular_low.py` da tese; as fontes deles não foram verificadas. Com os bancos, `dram/technology` não define
+latências.
+
+### LoW em ondas e híbrido
+
+`log_policy=low` ou `hybrid`; ambos exigem os bancos, além de `log_row_buffer/size` e `flush_latency`.
+
+- LoW (`subsubsec:DonutsOndas`): um registro por escrita na NVM. Cada onda tem no máximo uma linha por banco; o *log*
+  fecha quando enche, no fim da época e quando uma leitura ou escrita precisa de outra linha de um banco com registro
+  pendente. As linhas de dados só fecham depois do *log*.
+- `perf_model/nvm/low/waves=false`: comportamento publicado, sem garantia de ordem; o *log* fecha só quando enche e no
+  *commit*, e a escrita que registra espera o fechamento em andamento.
+- Híbrido (`sec:DonutsHibrida`): `EpochPredictor` consulta uma cache de regiões do PC (bits mais significativos,
+  `perf_model/epoch_predictor/region_size` em bytes). Região presente: a política não padrão; ausente: `default_mode`
+  (padrão `low`). `size`, `associativity` (sem padrão), `replacement_policy` e `threshold` configuráveis. O PC é o do
+  último acesso à memória do núcleo que disparou o *commit* (no *timeout*, o núcleo 0). LoR e LoW dividem um *row
+  buffer*, fechado na troca (`log.flushes-switch`).
+
+Estatísticas adicionais: `log.waves`, `wave-writes`, `flushes-conflict`, `flushes-read`, `flushes-end`,
+`write-buffer-full`, `flushes-switch`; `predictor.epochs-lor`, `epochs-low`, `hits`, `wrong-lor`, `wrong-low`,
+`insertions`, `removals`, `replacements`.
+
+Limitações:
+
+- um único banco de *log*, sem regiões de *log*, um controlador, um canal e um *rank* (o script da tese usa dois
+  subcanais); sem t_act; na LoR, o *log* não disputa os bancos de dados;
+- a época é dada como persistida na chegada do `PERSIST_REQ`, embora ondas em espera cheguem às células depois;
+  escritas ainda em espera no fim da simulação não são emitidas;
+- sem marca de época persistida, sem conteúdo dos registros e sem recuperação; gravações do *log* nas células não são
+  contadas em bytes nem em energia;
+- preditor no `CommitCntlr` (na tese, no controlador de memória); a primeira época não é prevista; no *replay* de
+  *trace* o PC é o traduzido (`va2pa`);
+- o artigo (§6.1.2) cobra o fechamento do pedido que estoura o *buffer*, e aqui quem paga é quem vem depois.
 
 ## Defeitos conhecidos
 
